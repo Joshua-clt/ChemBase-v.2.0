@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Any
 
-from nicegui import app, run, ui
+from nicegui import run, ui
 
 from chem_data import SGH_DICT, clean_val
 from database import (
@@ -13,38 +13,46 @@ from database import (
     approve_pending_synthese,
     create_user,
     delete_synthese_by_id,
-    delete_user_account,
     dismiss_password_reset,
     get_activity_logs,
     get_activity_usernames,
     get_all_labo_entries,
     get_all_syntheses,
-    get_all_users,
     get_api_key,
     get_audit_logs,
     get_db_backup_bytes,
+    get_db_engine_name,
     get_github_sync_status,
+    get_lab_members,
     get_lab_registration_settings,
+    get_membership,
     get_pending_password_resets,
     get_pending_syntheses,
     get_stock_alerts,
-    get_user_by_username,
     get_zero_result_searches,
     mark_all_alerts_read,
     read_db_status,
+    regenerate_lab_invite_code,
     reject_pending_synthese,
+    remove_lab_member,
     resolve_password_reset,
     rotate_api_key,
     sync_db_to_github,
-    update_lab_registration_settings,
+    update_lab_member_role,
+    update_lab_settings,
     update_synthese_by_id,
-    update_user_account,
     veto_audit_action,
 )
 from theme import safe_html
 
 SGH_OPTIONS = [f"{code} - {lbl}" for code, (lbl, _fn) in SGH_DICT.items()]
 ACTIVITY_CATEGORIES = ["Toutes", "CONNEXION", "INSCRIPTION", "STOCK", "LABO", "PROPOSITION", "CATALOGUE", "ADMIN", "COMPTE"]
+ROLE_LABELS = {
+    "owner": "Fondateur",
+    "admin": "Responsable",
+    "member": "Chercheur",
+    "viewer": "Lecteur",
+}
 
 
 def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str = "", props: str = ""):
@@ -73,9 +81,9 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
     with edit_fiche_dialog:
         edit_fiche_body = ui.element("div").classes("cb-modal-card")
 
-    user_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
-    with user_dialog:
-        user_body = ui.element("div").classes("cb-inspector-card").style("width:min(540px, 92vw) !important;")
+    member_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    with member_dialog:
+        member_body = ui.element("div").classes("cb-inspector-card").style("width:min(480px, 92vw) !important;")
 
     reset_pwd_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
     with reset_pwd_dialog:
@@ -84,6 +92,10 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
     confirm_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
     with confirm_dialog:
         confirm_body = ui.element("div").classes("cb-confirm-card")
+
+    def cur_lab_id() -> int:
+        lid = app_state.get("lab_id")
+        return int(lid) if lid is not None else 1
 
     def open_confirm_action(title: str, description: str, confirm_label: str, on_confirm):
         confirm_body.clear()
@@ -103,16 +115,17 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
         confirm_dialog.open()
 
     # ------------------------------------------------------------------
-    # ONGLET 4 : ANALYTIQUE R&D (KPI + GRAPHIQUES ADAPTATIFS CLAIR/SOMBRE)
+    # ONGLET 4 : ANALYTIQUE R&D (ISOLÉ AU LABORATOIRE ACTIF)
     # ------------------------------------------------------------------
     def render_analytics_tab():
         container = ui.element("div")
 
         def refresh_analytics():
-            st = read_db_status()
-            syntheses = get_all_syntheses()
-            labo_entries = get_all_labo_entries()
-            zero_searches = get_zero_result_searches()
+            lid = cur_lab_id()
+            st = read_db_status(lab_id=lid)
+            syntheses = get_all_syntheses(lab_id=lid)
+            labo_entries = get_all_labo_entries(lab_id=lid)
+            zero_searches = get_zero_result_searches(lab_id=lid)
 
             is_dark = bool(app_state.get("dark", True))
             ax_txt = "#94a3b8" if is_dark else "#475569"
@@ -270,7 +283,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                 }],
                             }).style("height:240px;width:100%;")
                         else:
-                            safe_html('<p class="muted-text">Aucun pictogramme SGH renseigné dans le catalogue.</p>')
+                            safe_html('<p class="muted-text">Aucun pictogramme SGH renseigné dans ce laboratoire.</p>')
 
                 with ui.element("div").classes("modal-grid"):
                     with ui.element("div").classes("hud-card"):
@@ -311,7 +324,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                         safe_html(
                             '<div class="section-kicker">VEILLE &amp; MANQUES CATALOGUE</div>'
                             '<h2>Recherches sans Résultat</h2>'
-                            '<p class="muted-small" style="margin-bottom:12px;">Molécules cherchées dans le Catalogue mais absentes de la base (capturées automatiquement).</p>'
+                            '<p class="muted-small" style="margin-bottom:12px;">Molécules cherchées dans ce laboratoire mais absentes de sa base.</p>'
                         )
                         if not zero_searches:
                             safe_html('<p class="muted-text">Aucune recherche infructueuse enregistrée pour le moment.</p>')
@@ -329,7 +342,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
         return refresh_analytics
 
     # ------------------------------------------------------------------
-    # ONGLET 6 : ADMINISTRATION, MODÉRATION, ACTIVITÉ LABO, VETO, COMPTES & SYSTÈME
+    # ONGLET 6 : ADMINISTRATION DU LABORATOIRE (ISOLÉ PAR LAB_ID)
     # ------------------------------------------------------------------
     def render_admin_tab():
         admin_root = ui.element("div")
@@ -341,7 +354,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
             if callable(on_data_changed):
                 on_data_changed()
 
-        def open_edit_fiche_modal(row: dict[str, Any], adm_name: str):
+        def open_edit_fiche_modal(row: dict[str, Any], adm_name: str, lid: int):
             sid = int(row["id"])
             raw_sgh = clean_val(row.get("Pictogrammes danger")).upper()
             init_sgh = [opt for opt in SGH_OPTIONS if opt.split(" - ")[0] in raw_sgh]
@@ -357,18 +370,21 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 with ui.element("div").classes("form-grid-2"):
                     f_prod = ui.input(label="Produit final *", value=clean_val(row.get("Produit final"))).props("outlined dense")
                     f_cas = ui.input(label="Numéro CAS", value=clean_val(row.get("Numéro CAS"))).props("outlined dense")
+                    f_smiles = ui.input(label="SMILES (ChemStudio)", value=clean_val(row.get("SMILES"))).props("outlined dense")
+                    f_rdt = ui.input(label="Rendement", value=clean_val(row.get("Rendement"))).props("outlined dense")
                     f_rx1 = ui.input(label="Réaction 1 *", value=clean_val(row.get("Réaction 1"))).props("outlined dense")
                     f_rx2 = ui.input(label="Réaction 2", value=clean_val(row.get("Réaction 2"))).props("outlined dense")
                     f_rea1 = ui.input(label="Réactif 1", value=clean_val(row.get("Réactifs 1"))).props("outlined dense")
                     f_rea2 = ui.input(label="Réactif 2", value=clean_val(row.get("Réactifs 2"))).props("outlined dense")
                     f_rea3 = ui.input(label="Réactif 3 / Catalyseur", value=clean_val(row.get("Réactifs 3"))).props("outlined dense")
                     f_rea4 = ui.input(label="Réactif 4 / Solvant", value=clean_val(row.get("Réactifs 4"))).props("outlined dense")
-                    f_rdt = ui.input(label="Rendement", value=clean_val(row.get("Rendement"))).props("outlined dense")
                     f_form = ui.input(label="Formule brute & masse", value=clean_val(row.get("Formule brute & masse"))).props("outlined dense")
                     f_etat = ui.input(label="État physique", value=clean_val(row.get("État physique"))).props("outlined dense")
-                    f_rare = ui.input(label="Rareté & Coût", value=clean_val(row.get("Rareté & Coût"))).props("outlined dense")
 
-                f_stock = ui.input(label="Conditions de stockage", value=clean_val(row.get("Conditions de stockage"))).props("outlined dense").style("margin-top:10px;width:100%;")
+                with ui.element("div").classes("form-grid-2").style("margin-top:10px;"):
+                    f_rare = ui.input(label="Rareté & Coût", value=clean_val(row.get("Rareté & Coût"))).props("outlined dense")
+                    f_stock = ui.input(label="Conditions de stockage", value=clean_val(row.get("Conditions de stockage"))).props("outlined dense")
+
                 f_sgh = ui.select(SGH_OPTIONS, multiple=True, value=init_sgh, label="Pictogrammes de danger SGH").props("outlined dense use-chips").style("margin-top:10px;width:100%;")
 
                 with ui.element("div").classes("form-grid-2").style("margin-top:10px;"):
@@ -379,7 +395,9 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                     if not clean_val(f_prod.value) or not clean_val(f_rx1.value):
                         ui.notify("Produit final et Réaction 1 sont obligatoires.", type="warning")
                         return
-                    sgh_str = ", ".join([x.split(" - ")[0] for x in (f_sgh.value or [])])
+                    raw_sgh_v = f_sgh.value
+                    sgh_list = raw_sgh_v if isinstance(raw_sgh_v, list) else []
+                    sgh_str = ", ".join([str(x).split(" - ")[0] for x in sgh_list])
                     payload = {
                         "Produit final": f_prod.value,
                         "Réaction 1": f_rx1.value,
@@ -397,10 +415,11 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                         "Pictogrammes danger": sgh_str,
                         "Rareté & Coût": f_rare.value,
                         "Conditions de stockage": f_stock.value,
+                        "SMILES": f_smiles.value,
                     }
-                    update_synthese_by_id(sid, payload, adm_name)
+                    update_synthese_by_id(sid, payload, adm_name, lab_id=lid)
                     edit_fiche_dialog.close()
-                    ui.notify(f"Fiche « {clean_val(f_prod.value)} » mise à jour (sauvegarde archivée dans l'audit).", type="positive")
+                    ui.notify(f"Fiche « {clean_val(f_prod.value)} » mise à jour.", type="positive")
                     notify_all()
 
                 with ui.element("div").style("display:flex;justify-content:flex-end;gap:10px;margin-top:16px;"):
@@ -409,130 +428,67 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
 
             edit_fiche_dialog.open()
 
-        def open_user_manage_modal(target_user: dict[str, Any], actor_name: str, actor_is_root: bool):
-            is_target_super = target_user["role"] == "superadmin"
-            is_target_root = bool(target_user.get("is_root", False))
-            uid = int(target_user["id"])
+        def open_member_manage_modal(member: dict[str, Any], actor_name: str, lid: int):
+            uid = int(member["id"])
+            uname_m = str(member["username"])
+            cur_role = str(member.get("lab_role") or "member")
 
-            if is_target_root and not actor_is_root:
-                ui.notify("Le compte Super-Admin fondateur est intouchable.", type="negative")
-                return
-
-            user_body.clear()
-            with user_body:
+            member_body.clear()
+            with member_body:
                 with ui.element("div").classes("modal-head"):
                     with ui.element("div"):
-                        kicker = "SUPER-ADMIN FONDATEUR · PLEINS POUVOIRS" if actor_is_root else "GESTION DE COMPTE · SUPER-ADMIN"
-                        safe_html(f'<div class="section-kicker">{kicker}</div>')
-                        root_tag = ' <span class="root-badge">FONDATEUR</span>' if is_target_root else ""
-                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.25rem;">Compte : {html.escape(target_user["username"])}{root_tag}</h2>')
-                    _btn("Fermer ✕", on_click=lambda _e: user_dialog.close())
+                        safe_html('<div class="section-kicker">GESTION DES MEMBRES DU LABORATOIRE</div>')
+                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.25rem;">{html.escape(uname_m)}</h2>')
+                    _btn("Fermer ✕", on_click=lambda _e: member_dialog.close())
 
-                in_uname = ui.input(label="Identifiant", value=target_user["username"]).props("outlined dense").style("width:100%;margin-bottom:10px;")
+                safe_html(
+                    '<p class="muted-small" style="margin:0 0 12px 0;">'
+                    'Ce rôle s\'applique uniquement dans cet espace laboratoire. Un chercheur peut avoir un rôle différent dans un autre laboratoire.'
+                    '</p>'
+                )
+                sel_role = ui.select(
+                    ROLE_LABELS,
+                    value=cur_role if cur_role in ROLE_LABELS else "member",
+                    label="Rôle dans ce laboratoire",
+                ).props("outlined dense").style("width:100%;margin-bottom:16px;")
 
-                role_options = ["superadmin"] if is_target_root else ["superadmin", "admin", "chercheur"]
-                in_role = ui.select(
-                    role_options,
-                    value=target_user["role"] if target_user["role"] in role_options else "admin",
-                    label="Rôle (promouvoir / rétrograder)",
-                ).props("outlined dense" + (" disable" if is_target_root else "")).style("width:100%;margin-bottom:10px;")
-
-                in_new_pwd = ui.input(
-                    label="Nouveau mot de passe (laisser vide pour ne pas changer)",
-                    password=True,
-                    password_toggle_button=True,
-                ).props("outlined dense").style("width:100%;margin-bottom:12px;")
-
-                in_confirm_super: Any = None
-                if is_target_super and not is_target_root:
-                    if actor_is_root:
-                        safe_html(
-                            '<div class="detail-box" style="padding:10px 14px;margin-bottom:12px;">'
-                            '<span class="muted-small" style="color:var(--accent);">'
-                            '<strong>Privilège Fondateur actif :</strong> vous pouvez modifier, rétrograder ou supprimer ce compte Super-Admin sans saisir son mot de passe.</span></div>'
-                        )
-                    else:
-                        safe_html(
-                            '<div class="warning-banner" style="padding:10px 14px;margin-bottom:12px;">'
-                            '<span style="font-size:0.82rem;color:var(--txt);">'
-                            '<strong style="color:var(--danger);">Protection Super-Admin :</strong> '
-                            'pour modifier, rétrograder ou supprimer ce compte Super-Admin, saisissez <strong>son mot de passe actuel</strong>.</span></div>'
-                        )
-                        in_confirm_super = ui.input(
-                            label=f"Mot de passe actuel de {target_user['username']} *",
-                            password=True,
-                            password_toggle_button=True,
-                        ).props("outlined dense").style("width:100%;margin-bottom:12px;")
-
-                def do_save_user(_e=None):
-                    conf = str(in_confirm_super.value or "") if in_confirm_super is not None else ""
-                    ok, msg = update_user_account(
-                        target_user_id=uid,
-                        new_username=str(in_uname.value or ""),
-                        new_password=str(in_new_pwd.value or ""),
-                        new_role=str(in_role.value or "admin"),
-                        confirm_super_pwd=conf,
-                        actor_username=actor_name,
-                        actor_is_root=actor_is_root,
-                    )
+                def do_save_role(_e=None):
+                    new_r = str(sel_role.value or "member")
+                    ok, msg = update_lab_member_role(lid, uid, new_r, actor_username=actor_name)
                     ui.notify(msg, type="positive" if ok else "negative")
                     if ok:
-                        cur_auth_u = app_state.get("auth_user")
-                        if cur_auth_u and int(cur_auth_u["id"]) == uid:
-                            refreshed = get_user_by_username(str(in_uname.value or target_user["username"]))
-                            app_state["auth_user"] = refreshed
-                            if refreshed:
-                                app_state["username"] = refreshed["username"]
-                                app.storage.user["auth_username"] = refreshed["username"]
-                        user_dialog.close()
+                        member_dialog.close()
                         notify_all()
 
-                def ask_delete_user(_e=None):
-                    conf = str(in_confirm_super.value or "") if in_confirm_super is not None else ""
-
-                    def really_del_user():
-                        ok, msg = delete_user_account(
-                            target_user_id=uid,
-                            confirm_super_pwd=conf,
-                            actor_username=actor_name,
-                            actor_is_root=actor_is_root,
-                        )
+                def ask_remove_member(_e=None):
+                    def really_remove():
+                        ok, msg = remove_lab_member(lid, uid, actor_username=actor_name)
                         ui.notify(msg, type="warning" if ok else "negative")
                         if ok:
-                            cur_auth_u = app_state.get("auth_user")
-                            if cur_auth_u and int(cur_auth_u["id"]) == uid:
-                                app_state["auth_user"] = None
-                                app_state["username"] = ""
-                                app.storage.user["auth_username"] = ""
-                                ui.navigate.reload()
-                                return
-                            user_dialog.close()
+                            member_dialog.close()
                             notify_all()
 
                     open_confirm_action(
-                        f"Supprimer le compte « {target_user['username']} » ?",
-                        "Cette suppression est définitive et révoque immédiatement les accès associés.",
-                        "Supprimer le compte",
-                        really_del_user,
+                        f"Retirer « {uname_m} » de ce laboratoire ?",
+                        "Son compte personnel reste intact, mais il n'aura plus accès aux données de ce laboratoire.",
+                        "Retirer du laboratoire",
+                        really_remove,
                     )
 
-                with ui.element("div").style("display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap;"):
-                    if not is_target_root:
-                        _btn("Supprimer le compte", classes="glass-btn glass-btn-danger", on_click=ask_delete_user)
-                    else:
-                        safe_html('<span class="muted-small">Compte fondateur protégé contre la suppression</span>')
-                    _btn("Enregistrer", classes="glass-btn glass-btn-accent", style="padding:8px 18px;", on_click=do_save_user)
+                with ui.element("div").style("display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;"):
+                    _btn("Retirer du labo", classes="glass-btn glass-btn-danger", on_click=ask_remove_member)
+                    _btn("Enregistrer le rôle", classes="glass-btn glass-btn-accent", on_click=do_save_role)
 
-            user_dialog.open()
+            member_dialog.open()
 
-        def open_resolve_reset_modal(req: dict[str, Any], actor_name: str):
+        def open_resolve_reset_modal(req: dict[str, Any], actor_name: str, lid: int):
             rid = int(req["id"])
             reset_pwd_body.clear()
             with reset_pwd_body:
                 with ui.element("div").classes("modal-head"):
                     with ui.element("div"):
                         safe_html('<div class="section-kicker">RÉINITIALISATION MOT DE PASSE</div>')
-                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.2rem;">Compte : {html.escape(req["username"])}</h2>')
+                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.2rem;">Compte : {html.escape(str(req["username"]))}</h2>')
                     _btn("Fermer ✕", on_click=lambda _e: reset_pwd_dialog.close())
 
                 in_tmp = ui.input(
@@ -541,7 +497,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 ).props("outlined dense").style("width:100%;margin-bottom:14px;")
 
                 def apply_reset(_e=None):
-                    ok, msg = resolve_password_reset(rid, str(in_tmp.value or ""), actor_name)
+                    ok, msg = resolve_password_reset(rid, str(in_tmp.value or ""), actor_name, lab_id=lid)
                     ui.notify(msg, type="positive" if ok else "negative")
                     if ok:
                         reset_pwd_dialog.close()
@@ -555,58 +511,59 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
 
         def refresh_admin():
             admin_root.clear()
+            lid = cur_lab_id()
             cur_auth = app_state.get("auth_user")
-            if cur_auth:
-                fresh_u = get_user_by_username(str(cur_auth["username"]))
-                if fresh_u:
-                    app_state["auth_user"] = fresh_u
-                    cur_auth = fresh_u
+            lab_role = str(app_state.get("lab_role") or "")
+            lab_name = str(app_state.get("lab_name") or "Laboratoire")
 
-            if not cur_auth or cur_auth.get("role") not in ("admin", "superadmin"):
+            if not cur_auth or lab_role not in ("owner", "admin"):
                 with admin_root:
                     safe_html(
                         '<div class="hud-card"><div class="section-kicker">ACCÈS RESTREINT</div>'
-                        '<h2>Espace réservé aux Administrateurs</h2>'
-                        '<p class="muted-text">Votre compte actuel ne dispose pas des droits de modération ou d\'administration.</p></div>'
+                        '<h2>Espace réservé aux Responsables du laboratoire</h2>'
+                        '<p class="muted-text">Votre rôle dans cet espace ne dispose pas des droits d\'administration.</p></div>'
                     )
                 return
 
+            mem_fresh = get_membership(int(cur_auth["id"]), lid)
+            mem_warnings = int(mem_fresh.get("warnings") or 0) if mem_fresh else 0
+            mem_ack = int(mem_fresh["warning_acknowledged"]) if (mem_fresh and mem_fresh.get("warning_acknowledged") is not None) else 1
+
             with admin_root:
-                is_super = cur_auth.get("role") == "superadmin"
-                is_root = bool(cur_auth.get("is_root", False))
+                is_owner = lab_role == "owner"
                 adm_name = str(cur_auth["username"])
 
-                if int(cur_auth.get("warnings") or 0) > 0 and int(cur_auth.get("warning_acknowledged") or 1) == 0:
+                if mem_warnings > 0 and mem_ack == 0:
                     with ui.element("div").classes("warning-banner"):
                         safe_html(
                             f'<div>'
-                            f'<strong style="color:var(--danger);font-size:0.95rem;">Avertissement Super-Admin reçu</strong>'
+                            f'<strong style="color:var(--danger);font-size:0.95rem;">Avertissement Fondateur reçu</strong>'
                             f'<div class="muted-small" style="color:var(--txt);margin-top:2px;">'
-                            f'Une de vos décisions récentes a fait l\'objet d\'un veto par un Super-Admin (total avertissements : {cur_auth["warnings"]}).</div>'
+                            f'Une de vos décisions récentes a fait l\'objet d\'un veto (total avertissements dans ce labo : {mem_warnings}).</div>'
                             f'</div>'
                         )
                         _btn(
                             "J'ai pris connaissance",
                             classes="glass-btn glass-btn-danger",
-                            on_click=lambda _e: (acknowledge_user_warnings(adm_name), refresh_admin()),
+                            on_click=lambda _e: (acknowledge_user_warnings(adm_name, lab_id=lid), refresh_admin()),
                         )
 
-                if not is_super and sub_state["section"] in ("activity", "audit", "users", "system"):
+                if not is_owner and sub_state["section"] in ("activity", "audit", "users", "system"):
                     sub_state["section"] = "moderation"
 
-                pending_list = get_pending_syntheses()
-                unread_alerts = get_stock_alerts(unread_only=True)
-                pending_resets = get_pending_password_resets() if is_super else []
+                pending_list = get_pending_syntheses(lab_id=lid)
+                unread_alerts = get_stock_alerts(unread_only=True, lab_id=lid)
+                pending_resets = get_pending_password_resets(lab_id=lid) if is_owner else []
 
                 with ui.element("div").classes("hud-card").style("padding:14px 18px;margin-bottom:16px;"):
-                    root_pill = '<span class="root-badge">FONDATEUR · PLEINS POUVOIRS</span>' if is_root else ""
+                    role_lbl = ROLE_LABELS.get(lab_role, lab_role).upper()
+                    root_pill = '<span class="root-badge">FONDATEUR DU LABO</span>' if is_owner else f'<span class="mono-tag">{html.escape(role_lbl)}</span>'
                     safe_html(
                         f'<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">'
                         f'<span class="status-dot status-ok"></span>'
-                        f'<strong style="color:var(--txt);">Gouvernance : {html.escape(adm_name)}</strong>'
-                        f'<span class="mono-tag">{html.escape(str(cur_auth["role"]).upper())}</span>'
+                        f'<strong style="color:var(--txt);">{html.escape(lab_name)} · {html.escape(adm_name)}</strong>'
                         f'{root_pill}'
-                        f'<span class="muted-small">PBKDF2-SHA256 · Routes sécurisées</span>'
+                        f'<span class="muted-small">{html.escape(get_db_engine_name())} · Données isolées</span>'
                         f'</div>'
                     )
 
@@ -615,12 +572,12 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                         ("alerts", f"Alertes Stock ({len(unread_alerts)})"),
                         ("catalogue", "Édition Catalogue"),
                     ]
-                    if is_super:
+                    if is_owner:
                         sub_tabs.append(("activity", "Activité du Labo"))
                         sub_tabs.append(("audit", "Journal d'Audit & Veto"))
-                        u_lbl = f"Comptes & Code Labo ({len(pending_resets)} MDP)" if pending_resets else "Comptes & Code Labo"
+                        u_lbl = f"Membres & Invitation ({len(pending_resets)} MDP)" if pending_resets else "Membres & Invitation"
                         sub_tabs.append(("users", u_lbl))
-                        sub_tabs.append(("system", "Sauvegarde, Sync & API"))
+                        sub_tabs.append(("system", "Base, Sauvegarde & API"))
 
                     with ui.element("div").style("display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;"):
                         for s_key, s_lbl in sub_tabs:
@@ -637,7 +594,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 # --- SECTION 1 : MODÉRATION ---
                 if sec == "moderation":
                     if not pending_list:
-                        safe_html('<div class="hud-card"><p class="muted-text">Aucune fiche en attente de validation. Tout est à jour.</p></div>')
+                        safe_html('<div class="hud-card"><p class="muted-text">Aucune fiche en attente de validation dans ce laboratoire.</p></div>')
                     else:
                         with ui.element("div").style("display:flex;flex-direction:column;gap:12px;"):
                             for item in pending_list:
@@ -663,7 +620,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                                 "Valider & Publier",
                                                 classes="glass-btn glass-btn-accent",
                                                 on_click=lambda _e, i=pid: (
-                                                    approve_pending_synthese(i, adm_name),
+                                                    approve_pending_synthese(i, adm_name, lab_id=lid),
                                                     ui.notify("Fiche publiée dans le catalogue !", type="positive"),
                                                     notify_all(),
                                                 ),
@@ -672,7 +629,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                                 "Rejeter",
                                                 classes="glass-btn glass-btn-danger",
                                                 on_click=lambda _e, i=pid: (
-                                                    reject_pending_synthese(i, adm_name),
+                                                    reject_pending_synthese(i, adm_name, lab_id=lid),
                                                     ui.notify("Proposition rejetée.", type="warning"),
                                                     notify_all(),
                                                 ),
@@ -680,7 +637,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
 
                 # --- SECTION 2 : ALERTES STOCK ---
                 elif sec == "alerts":
-                    alerts_all = get_stock_alerts(unread_only=False)
+                    alerts_all = get_stock_alerts(unread_only=False, lab_id=lid)
                     with ui.element("div").classes("hud-card"):
                         with ui.element("div").style("display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px;"):
                             safe_html('<div><div class="section-kicker">MONITORING INVENTAIRE</div><h2 style="margin:2px 0 0 0;">Alertes de Seuil &amp; Rupture</h2></div>')
@@ -688,10 +645,10 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                 _btn(
                                     "Tout marquer comme lu",
                                     classes="glass-btn glass-btn-accent",
-                                    on_click=lambda _e: (mark_all_alerts_read(), ui.notify("Alertes acquittées.", type="positive"), notify_all()),
+                                    on_click=lambda _e: (mark_all_alerts_read(lab_id=lid), ui.notify("Alertes acquittées.", type="positive"), notify_all()),
                                 )
                         if not alerts_all:
-                            safe_html('<p class="muted-text">Aucune alerte de stock enregistrée.</p>')
+                            safe_html('<p class="muted-text">Aucune alerte de stock enregistrée dans ce laboratoire.</p>')
                         else:
                             for al in alerts_all:
                                 lvl = clean_val(al.get("alert_level"))
@@ -708,15 +665,17 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                     f'</div></div>'
                                 )
 
-                # --- SECTION 3 : ÉDITION & MAINTENANCE CATALOGUE ---
+                # --- SECTION 3 : ÉDITION CATALOGUE ---
                 elif sec == "catalogue":
-                    all_syn = get_all_syntheses()
+                    all_syn = get_all_syntheses(lab_id=lid)
                     with ui.element("div").classes("hud-card"):
                         safe_html(
                             f'<div class="section-kicker">MAINTENANCE BASE</div>'
                             f'<h2>Fiches publiées ({len(all_syn)})</h2>'
-                            f'<p class="muted-small" style="margin-bottom:12px;">Toute modification ou suppression est enregistrée dans l\'audit et reste réversible par un Super-Admin.</p>'
+                            f'<p class="muted-small" style="margin-bottom:12px;">Toute modification ou suppression est enregistrée dans l\'audit de ce laboratoire et reste réversible par le Fondateur.</p>'
                         )
+                        if not all_syn:
+                            safe_html('<p class="muted-text">Aucune fiche dans ce laboratoire.</p>')
                         for r in all_syn:
                             sid = int(r["id"])
                             p_name = clean_val(r.get("Produit final"))
@@ -724,12 +683,12 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
 
                             def ask_del_fiche(_e=None, i=sid, p=p_name):
                                 def do_del():
-                                    delete_synthese_by_id(i, adm_name)
+                                    delete_synthese_by_id(i, adm_name, lab_id=lid)
                                     ui.notify(f"Fiche « {p} » supprimée (réversible via Audit).", type="warning")
                                     notify_all()
                                 open_confirm_action(
                                     f"Supprimer la fiche « {p} » ?",
-                                    "Elle sera retirée du Catalogue (un Super-Admin pourra toujours la restaurer depuis le Journal d'Audit).",
+                                    "Elle sera retirée du Catalogue (restaurable depuis le Journal d'Audit).",
                                     "Supprimer la fiche",
                                     do_del,
                                 )
@@ -744,7 +703,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                     _btn(
                                         "Modifier",
                                         style="padding:4px 11px;font-size:0.75rem;",
-                                        on_click=lambda _e, row=r: open_edit_fiche_modal(row, adm_name),
+                                        on_click=lambda _e, row=r: open_edit_fiche_modal(row, adm_name, lid),
                                     )
                                     _btn(
                                         "Supprimer",
@@ -753,27 +712,27 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                         on_click=ask_del_fiche,
                                     )
 
-                # --- SECTION 4 : FIL D'ACTIVITÉ UNIFIÉ « QUI FAIT QUOI » (SUPER-ADMIN) ---
-                elif sec == "activity" and is_super:
-                    known_users = ["Tous"] + get_activity_usernames()
+                # --- SECTION 4 : ACTIVITÉ DU LABO ---
+                elif sec == "activity" and is_owner:
+                    known_users = ["Tous"] + get_activity_usernames(lab_id=lid)
                     if act_filters["user"] not in known_users:
                         act_filters["user"] = "Tous"
 
                     with ui.element("div").classes("hud-card"):
                         safe_html(
-                            '<div class="section-kicker">SUPER-ADMIN · TRAÇABILITÉ GLOBALE</div>'
-                            '<h2>Activité du Laboratoire (Qui fait quoi ?)</h2>'
-                            '<p class="muted-small" style="margin-bottom:14px;">Connexions, inscriptions via Code Labo, prélèvements de stock, essais paillasse et propositions de fiches en temps réel.</p>'
+                            '<div class="section-kicker">FONDATEUR · TRAÇABILITÉ DU LABORATOIRE</div>'
+                            '<h2>Activité du Laboratoire</h2>'
+                            '<p class="muted-small" style="margin-bottom:14px;">Connexions, arrivées, prélèvements de stock, essais paillasse et propositions dans cet espace.</p>'
                         )
                         with ui.element("div").style("display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;margin-bottom:14px;"):
-                            sel_u = ui.select(known_users, value=act_filters["user"], label="Filtrer par utilisateur").props("outlined dense")
+                            sel_u = ui.select(known_users, value=act_filters["user"], label="Filtrer par membre").props("outlined dense")
                             sel_c = ui.select(ACTIVITY_CATEGORIES, value=act_filters["cat"], label="Filtrer par catégorie").props("outlined dense")
                             _btn("Actualiser", style="height:40px;", on_click=lambda _e: refresh_admin())
 
                         sel_u.on_value_change(lambda e: (act_filters.update(user=str(e.value or "Tous")), refresh_admin()))
                         sel_c.on_value_change(lambda e: (act_filters.update(cat=str(e.value or "Toutes")), refresh_admin()))
 
-                        acts = get_activity_logs(act_filters["user"], act_filters["cat"], limit=100)
+                        acts = get_activity_logs(act_filters["user"], act_filters["cat"], limit=100, lab_id=lid)
                         if not acts:
                             safe_html('<p class="muted-text">Aucune activité enregistrée pour ces filtres.</p>')
                         else:
@@ -803,20 +762,20 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                     f'</div></div>'
                                 )
 
-                # --- SECTION 5 : JOURNAL D'AUDIT & VETO (SUPER-ADMIN UNIQUEMENT) ---
-                elif sec == "audit" and is_super:
-                    logs = get_audit_logs()
+                # --- SECTION 5 : JOURNAL D'AUDIT & VETO ---
+                elif sec == "audit" and is_owner:
+                    logs = get_audit_logs(lab_id=lid)
                     with ui.element("div").classes("hud-card"):
                         safe_html(
-                            '<div class="section-kicker">SUPER-ADMIN UNIQUEMENT · CONTRÔLE &amp; VETO</div>'
+                            '<div class="section-kicker">FONDATEUR · CONTRÔLE &amp; VETO</div>'
                             '<h2>Journal d\'Audit Administrateur</h2>'
-                            '<p class="muted-small" style="margin-bottom:14px;">Annulez toute validation, rejet, modification ou suppression effectuée sur le catalogue, avec ou sans avertissement à l\'administrateur concerné.</p>'
+                            '<p class="muted-small" style="margin-bottom:14px;">Annulez toute validation, rejet, modification ou suppression effectuée sur le catalogue de ce laboratoire.</p>'
                         )
                         if not logs:
                             safe_html('<p class="muted-text">Aucune action enregistrée dans le journal d\'audit.</p>')
                         else:
                             for lg in logs:
-                                lid = int(lg["id"])
+                                lid_log = int(lg["id"])
                                 act = clean_val(lg.get("action_type")).upper()
                                 is_rev = int(lg.get("reverted") or 0) == 1
                                 has_payload = bool(clean_val(lg.get("payload_json")))
@@ -835,8 +794,8 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                                 f'<div class="muted-small" style="margin-top:2px;">Par <strong style="color:var(--txt);">{html.escape(clean_val(lg.get("admin_username")))}</strong> · {html.escape(clean_val(lg.get("timestamp")))}</div>'
                                             )
                                         if can_veto:
-                                            def do_veto(log_id=lid, warn=False):
-                                                ok, msg = veto_audit_action(log_id, adm_name, send_warning=warn)
+                                            def do_veto(log_id=lid_log, warn=False):
+                                                ok, msg = veto_audit_action(log_id, adm_name, send_warning=warn, lab_id=lid)
                                                 ui.notify(msg, type="positive" if ok else "negative")
                                                 if ok:
                                                     notify_all()
@@ -845,42 +804,60 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                                 _btn(
                                                     "Annuler (Veto)",
                                                     style="padding:5px 11px;font-size:0.75rem;",
-                                                    on_click=lambda _e, i=lid: do_veto(i, False),
+                                                    on_click=lambda _e, i=lid_log: do_veto(i, False),
                                                 )
                                                 if clean_val(lg.get("admin_username")).lower() != adm_name.lower():
                                                     _btn(
                                                         "Veto + Avertir",
                                                         classes="glass-btn glass-btn-danger",
                                                         style="padding:5px 11px;font-size:0.75rem;",
-                                                        on_click=lambda _e, i=lid: do_veto(i, True),
+                                                        on_click=lambda _e, i=lid_log: do_veto(i, True),
                                                     )
 
-                # --- SECTION 6 : COMPTES, HIÉRARCHIE & CODE LABORATOIRE (SUPER-ADMIN) ---
-                elif sec == "users" and is_super:
-                    users = get_all_users()
-                    reg_cfg = get_lab_registration_settings()
+                # --- SECTION 6 : MEMBRES, RÔLES & CODE D'INVITATION ---
+                elif sec == "users" and is_owner:
+                    members = get_lab_members(lid)
+                    reg_cfg = get_lab_registration_settings(lab_id=lid)
+                    inv_code = str(reg_cfg["code"])
+                    copy_code_js = html.escape(f"window.cbCopyText({json.dumps(inv_code)}, 'Code d\\'invitation')", quote=True)
 
                     with ui.element("div").classes("hud-card").style("margin-bottom:16px;border-left:3px solid var(--cyan);"):
                         safe_html(
-                            '<div class="section-kicker">INSCRIPTION AUTONOME SÉCURISÉE (OPTION A)</div>'
-                            '<h2>Code d\'Accès Laboratoire</h2>'
-                            '<p class="muted-small" style="margin-bottom:12px;">Toute personne connaissant ce code peut créer son compte <strong>chercheur</strong> sans validation manuelle. Modifiez-le à tout moment ou fermez les inscriptions en 1 clic.</p>'
+                            '<div class="section-kicker">ESPACE LABORATOIRE · INVITATIONS</div>'
+                            '<h2>Nom &amp; Code d\'Invitation du Laboratoire</h2>'
+                            '<p class="muted-small" style="margin-bottom:12px;">Partagez ce code à vos collègues pour qu\'ils rejoignent directement cet espace en tant que <strong>Chercheur</strong>. Vous pouvez le régénérer ou fermer les invitations à tout moment.</p>'
+                            f'<div class="kv-item copyable-tag" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;" '
+                            f'title="Cliquer pour copier le code d\'invitation" onclick="{copy_code_js}">'
+                            f'<div><div class="kv-label">Code d\'invitation actif (clic pour copier)</div>'
+                            f'<div class="kv-val" style="font-family:\'JetBrains Mono\',monospace;color:var(--accent);font-size:1.05rem;">{html.escape(inv_code)}</div></div>'
+                            f'<span class="mono-tag">Copier ⧉</span></div>'
                         )
-                        with ui.element("div").style("display:grid;grid-template-columns:1.4fr auto auto;gap:12px;align-items:center;"):
-                            in_lab_code = ui.input(label="Code Laboratoire actif", value=str(reg_cfg["code"])).props("outlined dense")
-                            sw_reg_open = ui.switch("Inscriptions ouvertes", value=bool(reg_cfg["open"]))
+                        with ui.element("div").style("display:grid;grid-template-columns:1.2fr 1fr auto auto auto;gap:10px;align-items:center;"):
+                            in_lab_name = ui.input(label="Nom du laboratoire", value=str(reg_cfg.get("name") or lab_name)).props("outlined dense")
+                            in_lab_code = ui.input(label="Code d'invitation", value=inv_code).props("outlined dense")
+                            sw_reg_open = ui.switch("Invitations ouvertes", value=bool(reg_cfg["open"]))
 
-                            def save_reg_cfg(_e=None):
-                                ok, msg = update_lab_registration_settings(
+                            def save_lab_cfg(_e=None):
+                                ok, msg = update_lab_settings(
+                                    lid,
+                                    str(in_lab_name.value or ""),
                                     str(in_lab_code.value or ""),
                                     bool(sw_reg_open.value),
                                     actor_username=adm_name,
                                 )
                                 ui.notify(msg, type="positive" if ok else "negative")
                                 if ok:
+                                    app_state["lab_name"] = clean_val(in_lab_name.value) or lab_name
                                     refresh_admin()
 
-                            _btn("Enregistrer le code", classes="glass-btn glass-btn-accent", style="height:40px;", on_click=save_reg_cfg)
+                            def do_regen_code(_e=None):
+                                ok, msg, _new_c = regenerate_lab_invite_code(lid, actor_username=adm_name)
+                                ui.notify(msg, type="positive" if ok else "negative")
+                                if ok:
+                                    refresh_admin()
+
+                            _btn("Enregistrer", classes="glass-btn glass-btn-accent", style="height:40px;", on_click=save_lab_cfg)
+                            _btn("Régénérer", style="height:40px;", on_click=do_regen_code)
 
                     if pending_resets:
                         with ui.element("div").classes("hud-card").style("margin-bottom:16px;border-left:3px solid var(--warn);"):
@@ -892,59 +869,52 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                 rid = int(req["id"])
                                 with ui.element("div").classes("kv-item").style("display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:7px;flex-wrap:wrap;"):
                                     safe_html(
-                                        f'<div><strong style="color:var(--txt);">{html.escape(req["username"])}</strong> '
-                                        f'<span class="muted-small">· demandée le {html.escape(req["requested_at"])}</span></div>'
+                                        f'<div><strong style="color:var(--txt);">{html.escape(str(req["username"]))}</strong> '
+                                        f'<span class="muted-small">· demandée le {html.escape(str(req["requested_at"]))}</span></div>'
                                     )
                                     with ui.element("div").style("display:flex;gap:6px;"):
                                         _btn(
                                             "Définir nouveau MDP",
                                             classes="glass-btn glass-btn-accent",
                                             style="padding:5px 11px;font-size:0.75rem;",
-                                            on_click=lambda _e, rq=req: open_resolve_reset_modal(rq, adm_name),
+                                            on_click=lambda _e, rq=req: open_resolve_reset_modal(rq, adm_name, lid),
                                         )
                                         _btn(
                                             "Ignorer",
                                             style="padding:5px 10px;font-size:0.75rem;",
-                                            on_click=lambda _e, i=rid: (dismiss_password_reset(i), notify_all()),
+                                            on_click=lambda _e, i=rid: (dismiss_password_reset(i, lab_id=lid), notify_all()),
                                         )
 
                     with ui.element("div").classes("modal-grid"):
                         with ui.element("div").classes("hud-card"):
-                            rule_hint = (
-                                "En tant que Super-Admin Fondateur, vous pouvez modifier/supprimer n'importe quel compte sans mot de passe."
-                                if is_root
-                                else "Le Super-Admin Fondateur est intouchable. Toute action sur un autre Super-Admin exige son mot de passe."
-                            )
                             safe_html(
-                                '<div class="section-kicker">SUPER-ADMIN · HIÉRARCHIE</div>'
-                                f'<h2>Comptes existants ({len(users)})</h2>'
-                                f'<p class="muted-small" style="margin-bottom:12px;">{html.escape(rule_hint)}</p>'
+                                '<div class="section-kicker">ÉQUIPE DU LABORATOIRE</div>'
+                                f'<h2>Membres actifs ({len(members)})</h2>'
+                                '<p class="muted-small" style="margin-bottom:12px;">Attribuez le rôle <strong>Fondateur</strong>, <strong>Responsable</strong>, <strong>Chercheur</strong> ou <strong>Lecteur</strong> (lecture seule).</p>'
                             )
-                            for u in users:
-                                u_is_root = bool(u.get("is_root", False))
-                                w_cnt = int(u.get("warnings") or 0)
+                            for m in members:
+                                m_role = str(m.get("lab_role") or "member")
+                                m_role_lbl = ROLE_LABELS.get(m_role, m_role).upper()
+                                w_cnt = int(m.get("warnings") or 0)
                                 w_tag = f'<span class="stock-pill stock-low">{w_cnt} avert.</span>' if w_cnt > 0 else ""
-                                root_tag = '<span class="root-badge">FONDATEUR</span>' if u_is_root else ""
+                                role_badge = '<span class="root-badge">FONDATEUR</span>' if m_role == "owner" else f'<span class="mono-tag">{html.escape(m_role_lbl)}</span>'
                                 with ui.element("div").classes("kv-item").style("display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;"):
                                     safe_html(
                                         f'<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">'
-                                        f'<strong style="color:var(--txt);">{html.escape(u["username"])}</strong>'
-                                        f'<span class="mono-tag">{html.escape(u["role"].upper())}</span>{root_tag}{w_tag}</div>'
+                                        f'<strong style="color:var(--txt);">{html.escape(str(m["username"]))}</strong>'
+                                        f'{role_badge}{w_tag}</div>'
                                     )
-                                    if u_is_root and not is_root:
-                                        safe_html('<span class="muted-small">Protégé</span>')
-                                    else:
-                                        _btn(
-                                            "Gérer / Rétrograder",
-                                            style="padding:4px 11px;font-size:0.75rem;",
-                                            on_click=lambda _e, usr=u: open_user_manage_modal(usr, adm_name, is_root),
-                                        )
+                                    _btn(
+                                        "Gérer rôle",
+                                        style="padding:4px 11px;font-size:0.75rem;",
+                                        on_click=lambda _e, mem=m: open_member_manage_modal(mem, adm_name, lid),
+                                    )
 
                         with ui.element("div").classes("hud-card"):
-                            safe_html('<div class="section-kicker">NOUVEL ACCÈS</div><h2>Créer un compte manuellement</h2>')
+                            safe_html('<div class="section-kicker">NOUVEL ACCÈS DIRECT</div><h2>Créer un compte dans ce labo</h2>')
                             new_u = ui.input(label="Identifiant").props("outlined dense").style("width:100%;margin-bottom:10px;")
                             new_p = ui.input(label="Mot de passe (min. 6 car.)", password=True, password_toggle_button=True).props("outlined dense").style("width:100%;margin-bottom:10px;")
-                            new_r = ui.select(["chercheur", "admin", "superadmin"], value="chercheur", label="Rôle").props("outlined dense").style("width:100%;margin-bottom:14px;")
+                            new_r = ui.select(ROLE_LABELS, value="member", label="Rôle dans ce laboratoire").props("outlined dense").style("width:100%;margin-bottom:14px;")
 
                             def do_create(_e=None):
                                 u_val = clean_val(new_u.value)
@@ -952,17 +922,19 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                 if not u_val or len(p_val) < 6:
                                     ui.notify("Indiquez un identifiant et un mot de passe d'au moins 6 caractères.", type="warning")
                                     return
-                                ok = create_user(u_val, p_val, str(new_r.value or "chercheur"), actor_username=adm_name)
+                                r_val = str(new_r.value or "member")
+                                ok = create_user(u_val, p_val, r_val, actor_username=adm_name, lab_id=lid)
                                 if ok:
-                                    ui.notify(f"Compte « {u_val} » ({new_r.value}) créé.", type="positive")
+                                    ui.notify(f"Compte « {u_val} » ({ROLE_LABELS.get(r_val, r_val)}) ajouté à ce laboratoire.", type="positive")
                                     refresh_admin()
                                 else:
                                     ui.notify("Cet identifiant existe déjà.", type="negative")
 
-                            _btn("Créer le compte", classes="glass-btn glass-btn-accent", on_click=do_create)
+                            _btn("Créer et ajouter au labo", classes="glass-btn glass-btn-accent", on_click=do_create)
 
-                # --- SECTION 7 : SAUVEGARDE SQLITE, SYNC ASYNC & CLÉ API CHEMSTUDIO ---
-                elif sec == "system" and is_super:
+                # --- SECTION 7 : BASE DE DONNÉES, SAUVEGARDE & CLÉ API CHEMSTUDIO ---
+                elif sec == "system" and is_owner:
+                    engine_name = get_db_engine_name()
                     gh = get_github_sync_status()
                     db_bytes = get_db_backup_bytes()
                     size_kb = len(db_bytes) / 1024.0
@@ -970,45 +942,59 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                         "status-warn" if gh.get("pending")
                         else ("status-ok" if gh["last_ok"] is True else ("status-err" if gh["last_ok"] is False else "status-warn"))
                     )
-                    api_key, from_env = get_api_key()
+                    api_key, from_env = get_api_key(lab_id=lid)
                     copy_key_js = html.escape(f"window.cbCopyText({json.dumps(api_key)}, 'Clé API ChemStudio')", quote=True)
 
                     with ui.element("div").classes("modal-grid").style("margin-bottom:16px;"):
                         with ui.element("div").classes("hud-card"):
                             safe_html(
-                                '<div class="section-kicker">ARCHIVE COMPLÈTE</div>'
-                                '<h2>Sauvegarde Locale SQLite</h2>'
-                                f'<p class="muted-text" style="margin-bottom:14px;">Téléchargez une copie instantanée de <code>chimie_db.sqlite</code> ({size_kb:.1f} Ko) contenant le catalogue, l\'inventaire, les mouvements, le Cahier de Laboratoire (pièces jointes BLOB incluses), les comptes hachés et les journaux.</p>'
+                                f'<div class="section-kicker">MOTEUR DE BASE DE DONNÉES · {html.escape(engine_name.upper())}</div>'
+                                '<h2>Stockage &amp; Sauvegarde</h2>'
                             )
+                            if engine_name == "PostgreSQL":
+                                safe_html(
+                                    '<p class="muted-text" style="margin-bottom:10px;">'
+                                    'L\'application est connectée à <strong>PostgreSQL</strong> via <code>DATABASE_URL</code>. '
+                                    'Vos données multi-laboratoires persistent de manière native entre les redémarrages Render.'
+                                    '</p>'
+                                    '<span class="stock-pill stock-ok">PostgreSQL Cloud actif</span>'
+                                )
+                            else:
+                                safe_html(
+                                    f'<p class="muted-text" style="margin-bottom:14px;">'
+                                    f'Mode SQLite local (<code>chimie_db.sqlite</code> · {size_kb:.1f} Ko). '
+                                    f'Configurez <code>DATABASE_URL</code> sur Render pour basculer automatiquement sur PostgreSQL.'
+                                    f'</p>'
+                                )
 
-                            def download_backup(_e=None):
-                                raw = get_db_backup_bytes()
-                                if not raw:
-                                    ui.notify("Fichier chimie_db.sqlite introuvable.", type="negative")
-                                    return
-                                stamp = datetime.now().strftime("%Y%m%d_%H%M")
-                                ui.download(raw, f"chimie_db_backup_{stamp}.sqlite")
+                                def download_backup(_e=None):
+                                    raw = get_db_backup_bytes()
+                                    if not raw:
+                                        ui.notify("Fichier chimie_db.sqlite introuvable.", type="negative")
+                                        return
+                                    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                                    ui.download(raw, f"chimie_db_backup_{stamp}.sqlite")
 
-                            _btn(
-                                "Télécharger chimie_db.sqlite",
-                                classes="glass-btn glass-btn-accent",
-                                style="padding:10px 18px;",
-                                on_click=download_backup,
-                            )
+                                _btn(
+                                    "Télécharger chimie_db.sqlite",
+                                    classes="glass-btn glass-btn-accent",
+                                    style="padding:10px 18px;",
+                                    on_click=download_backup,
+                                )
 
                         with ui.element("div").classes("hud-card"):
                             safe_html(
-                                '<div class="section-kicker">PERSISTANCE CLOUD · ASYNCHRONE (RENDER)</div>'
-                                '<h2>Synchronisation GitHub</h2>'
+                                '<div class="section-kicker">ÉTAT DE PERSISTANCE</div>'
+                                '<h2>Statut du Stockage</h2>'
                                 f'<div class="kv-grid" style="margin-bottom:12px;">'
-                                f'<div class="kv-item"><div class="kv-label">Configuration</div><div class="kv-val">{"Active (" + html.escape(str(gh["repo"])) + ")" if gh["configured"] else "Mode local"}</div></div>'
-                                f'<div class="kv-item"><div class="kv-label">Dernière synchro</div><div class="kv-val">{html.escape(str(gh["last_sync"]))}</div></div>'
+                                f'<div class="kv-item"><div class="kv-label">Moteur actif</div><div class="kv-val">{html.escape(engine_name)}</div></div>'
+                                f'<div class="kv-item"><div class="kv-label">Dernier état</div><div class="kv-val">{html.escape(str(gh["last_sync"]))}</div></div>'
                                 f'</div>'
                                 f'<div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;">'
                                 f'<span class="status-dot {sync_dot}"></span>'
                                 f'<span class="muted-small">{html.escape(str(gh["message"]))}</span></div>'
                             )
-                            if gh["configured"]:
+                            if gh["configured"] and engine_name != "PostgreSQL":
                                 async def force_sync(_e=None):
                                     ui.notify("Synchronisation vers GitHub en cours...", type="info")
                                     await run.io_bound(sync_db_to_github)
@@ -1019,31 +1005,31 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                 _btn("Forcer une synchronisation maintenant", on_click=force_sync)
 
                     with ui.element("div").classes("hud-card").style("border-left:3px solid var(--accent);"):
-                        src_lbl = "Variable d'environnement Render (CHEMSTUDIO_API_KEY)" if from_env else "Générée automatiquement dans SQLite"
+                        src_lbl = "Clé dédiée à ce laboratoire" if not from_env else "Variable d'environnement CHEMSTUDIO_API_KEY"
                         safe_html(
-                            '<div class="section-kicker">PONT EXTERNE · SÉCURITÉ API (FUTUR CHEMSTUDIO)</div>'
-                            '<h2>Clé d\'Accès API REST</h2>'
-                            f'<p class="muted-small" style="margin-bottom:12px;">Les routes <code>/api/v1/catalog</code> et <code>/api/v1/molecule/{{cas}}</code> exigent désormais soit une session ChemBase connectée, soit l\'en-tête HTTP <code>X-API-Key</code> ci-dessous ({html.escape(src_lbl)}).</p>'
+                            '<div class="section-kicker">PONT CHEMSTUDIO · CLÉ ISOLÉE PAR LABORATOIRE</div>'
+                            f'<h2>Clé d\'Accès API — {html.escape(lab_name)}</h2>'
+                            f'<p class="muted-small" style="margin-bottom:12px;">Cette clé donne accès uniquement au catalogue de <strong>{html.escape(lab_name)}</strong> via <code>/api/v1/catalog</code> ({html.escape(src_lbl)}).</p>'
                             f'<div class="kv-item copyable-tag" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;" '
                             f'title="Cliquer pour copier la clé API" onclick="{copy_key_js}">'
-                            f'<div><div class="kv-label">X-API-Key (clic pour copier)</div>'
+                            f'<div><div class="kv-label">X-API-Key de ce laboratoire (clic pour copier)</div>'
                             f'<div class="kv-val" style="font-family:\'JetBrains Mono\',monospace;color:var(--cyan);">{html.escape(api_key)}</div></div>'
                             f'<span class="mono-tag">Copier ⧉</span></div>'
                         )
                         if not from_env:
                             def ask_rotate(_e=None):
                                 def do_rotate():
-                                    ok, msg = rotate_api_key(adm_name)
+                                    ok, msg = rotate_api_key(adm_name, lab_id=lid)
                                     ui.notify(msg, type="positive" if ok else "negative")
                                     refresh_admin()
                                 open_confirm_action(
-                                    "Régénérer la clé API ChemStudio ?",
-                                    "L'ancienne clé sera immédiatement révoquée et devra être mise à jour dans vos modules externes.",
+                                    f"Régénérer la clé API de « {lab_name} » ?",
+                                    "L'ancienne clé sera immédiatement révoquée et devra être mise à jour dans ChemStudio.",
                                     "Régénérer la clé",
                                     do_rotate,
                                 )
 
-                            _btn("Régénérer une nouvelle clé API", classes="glass-btn glass-btn-danger", on_click=ask_rotate)
+                            _btn("Régénérer la clé API de ce labo", classes="glass-btn glass-btn-danger", on_click=ask_rotate)
 
         refresh_admin()
         return refresh_admin

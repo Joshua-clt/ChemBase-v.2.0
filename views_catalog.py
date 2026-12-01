@@ -64,8 +64,8 @@ def _extract_yield_val(val: str) -> float:
     return float(m.group(1)) if m else -1.0
 
 
-def _fast_card_2d_url(cas: str, prod: str) -> str:
-    smi = FAST_SMILES_MAP.get(cas.lower()) or FAST_SMILES_MAP.get(prod.lower())
+def _fast_card_2d_url(cas: str, prod: str, smiles: str = "") -> str:
+    smi = clean_val(smiles) or FAST_SMILES_MAP.get(cas.lower()) or FAST_SMILES_MAP.get(prod.lower())
     if smi:
         return get_vector_depict_url(smi, style="cow", w=220, h=170, zoom=2.5) or ""
     if cas:
@@ -147,6 +147,10 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
 
     prefill_bridge: dict[str, Any] = {"fn": None}
 
+    def cur_lab_id() -> int | None:
+        lid = app_state.get("lab_id")
+        return int(lid) if lid is not None else None
+
     def make_open_fiche_handler(target_row: dict[str, Any], close_inspector: bool = False):
         async def _handler(_e=None):
             if close_inspector:
@@ -160,11 +164,12 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         return _handler
 
     def open_reaction_inspector(rx_name: str):
+        lid = cur_lab_id()
         rx_clean = clean_val(rx_name)
         key = rx_clean.lower()
         scheme = GENERAL_RXN_SCHEMES.get(key)
         details = REACTION_DETAILS.get(key)
-        all_rows = get_all_syntheses()
+        all_rows = get_all_syntheses(lab_id=lid)
         related = [
             r for r in all_rows
             if clean_val(r.get("Réaction 1")).lower() == key
@@ -216,9 +221,9 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 )
 
             with ui.element("div").classes("detail-box"):
-                safe_html(f'<div class="detail-title">Synthèses du catalogue utilisant cette réaction ({len(related)})</div>')
+                safe_html(f'<div class="detail-title">Synthèses du laboratoire utilisant cette réaction ({len(related)})</div>')
                 if not related:
-                    safe_html('<span class="muted-small">Aucune autre synthèse trouvée.</span>')
+                    safe_html('<span class="muted-small">Aucune autre synthèse trouvée dans cet espace.</span>')
                 else:
                     with ui.element("div").style("display:flex;flex-wrap:wrap;gap:8px;"):
                         for rel in related:
@@ -232,9 +237,10 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         inspector_dialog.open()
 
     async def open_reactant_inspector(reactant_name: str):
+        lid = cur_lab_id()
         rea_clean = clean_val(reactant_name)
-        inv_map = get_inventory_map()
-        all_rows = get_all_syntheses()
+        inv_map = get_inventory_map(lab_id=lid)
+        all_rows = get_all_syntheses(lab_id=lid)
         used_in = [
             r for r in all_rows
             if any(clean_val(r.get(f"Réactifs {i}")).lower() == rea_clean.lower() for i in range(1, 5))
@@ -339,9 +345,11 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                                 )
 
     async def open_fiche(row: dict[str, Any]):
+        lid = cur_lab_id()
         sid = row.get("id")
         prod = clean_val(row.get("Produit final")) or "Molécule"
         cas = clean_val(row.get("Numéro CAS"))
+        smi = clean_val(row.get("SMILES"))
         rdt = clean_val(row.get("Rendement"))
         rx1, rx2 = clean_val(row.get("Réaction 1")), clean_val(row.get("Réaction 2"))
         comm = clean_val(row.get("Commentaire"))
@@ -352,14 +360,19 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         stockage = clean_val(row.get("Conditions de stockage")) or "N/A"
         pictos = clean_val(row.get("Pictogrammes danger"))
         reactants = [clean_val(row.get(f"Réactifs {i}")) for i in range(1, 5) if clean_val(row.get(f"Réactifs {i}"))]
-        inv_map = get_inventory_map()
+        inv_map = get_inventory_map(lab_id=lid)
         feas = _check_synthesis_feasibility(row, inv_map)
-        img_2d = _fast_card_2d_url(cas, prod)
+        img_2d = _fast_card_2d_url(cas, prod, smiles=smi)
         viewer_mode = {"mode": "2d"}
 
         cas_tag = (
             f'<span class="mono-tag copyable-tag" title="Cliquer pour copier le CAS" onclick="{_copy_onclick(cas, f"CAS {cas}")}">CAS {html.escape(cas)} ⧉</span>'
             if cas
+            else ""
+        )
+        smi_tag = (
+            f'<span class="mono-tag copyable-tag" title="Cliquer pour copier le SMILES" onclick="{_copy_onclick(smi, "SMILES")}">SMILES ⧉</span>'
+            if smi
             else ""
         )
         rdt_tag = f'<span class="yield-tag">Rdt {html.escape(rdt)}</span>' if rdt else ""
@@ -383,7 +396,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             f"&stockage={urllib.parse.quote(stockage)}"
             f"&op={op_enc}"
         )
-        print_url = f"/api/print/fiche/{int(sid)}" if sid else ""
+        lab_q = f"?lab_id={lid}" if lid is not None else ""
+        print_url = f"/api/print/fiche/{int(sid)}{lab_q}" if sid else ""
 
         def launch_labo(_e=None):
             fiche_dialog.close()
@@ -397,7 +411,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                     safe_html('<div class="section-kicker">SPÉCIFICATION TECHNIQUE &amp; SYNTHÈSE</div>')
                     safe_html(
                         f'<h2 style="margin:4px 0 4px 0;font-size:1.45rem;">{html.escape(prod)}</h2>'
-                        f'<div class="mol-subrow">{cas_tag}{rdt_tag}{_stock_badge_html(prod, inv_map)}{feas_pill}</div>'
+                        f'<div class="mol-subrow">{cas_tag}{smi_tag}{rdt_tag}{_stock_badge_html(prod, inv_map)}{feas_pill}</div>'
                     )
                 with ui.element("div").style("display:flex;gap:7px;flex-wrap:wrap;align-items:center;"):
                     _btn(
@@ -577,10 +591,11 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             )
 
     # ------------------------------------------------------------------
-    # ONGLET 1 : CATALOGUE & SYNTHÈSES
+    # ONGLET 1 : CATALOGUE & SYNTHÈSES (ISOLÉ AU LABORATOIRE ACTIF)
     # ------------------------------------------------------------------
     def render_catalog_tab():
-        all_rows = get_all_syntheses()
+        lid = cur_lab_id()
+        all_rows = get_all_syntheses(lab_id=lid)
         reactions_list = sorted({
             clean_val(r.get(col))
             for r in all_rows
@@ -625,9 +640,10 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             return str(app_state.get("username", "chercheur"))
 
         def get_filtered_rows():
-            rows = get_all_syntheses()
-            favs = get_favorites(current_username())
-            inv_map = get_inventory_map()
+            active_lid = cur_lab_id()
+            rows = get_all_syntheses(lab_id=active_lid)
+            favs = get_favorites(current_username(), lab_id=active_lid)
+            inv_map = get_inventory_map(lab_id=active_lid)
             q = clean_val(filters["q"]).lower()
             rx_f = str(filters["rx"])
             rea_f = str(filters["rea"])
@@ -641,7 +657,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 if rea_f != "Tous" and rea_f not in [clean_val(r.get(f"Réactifs {i}")) for i in range(1, 5)]:
                     continue
                 if q:
-                    blob = " ".join(clean_val(r.get(c)) for c in BASE_COLS).lower()
+                    blob = " ".join([clean_val(r.get(c)) for c in BASE_COLS] + [clean_val(r.get("SMILES"))]).lower()
                     if q not in blob:
                         continue
                 feas = _check_synthesis_feasibility(r, inv_map)
@@ -677,11 +693,12 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 return
             log_timer["ref"] = ui.timer(
                 1.5,
-                lambda q=q_text, rx=str(filters["rx"]), rea=str(filters["rea"]): log_search(q, "", rx, rea, 0),
+                lambda q=q_text, rx=str(filters["rx"]), rea=str(filters["rea"]), lab=cur_lab_id(): log_search(q, "", rx, rea, 0, lab_id=lab),
                 once=True,
             )
 
         def refresh_grid():
+            active_lid = cur_lab_id()
             filtered_pairs, favs, inv_map = get_filtered_rows()
 
             if len(filtered_pairs) == 0 and clean_val(filters["q"]):
@@ -712,8 +729,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 if not filtered_pairs:
                     safe_html(
                         '<div class="hud-card"><div class="section-kicker">AUCUN RÉSULTAT</div>'
-                        '<h2>Aucune molécule ne correspond à vos filtres</h2>'
-                        '<p class="muted-text">Cette recherche est enregistrée pour la veille catalogue. Vous pouvez aussi proposer cette fiche dans l\'onglet dédié.</p></div>'
+                        '<h2>Aucune molécule dans ce laboratoire pour ces filtres</h2>'
+                        '<p class="muted-text">Ajoutez votre première fiche dans l\'onglet Nouvelle Fiche ou ajustez vos critères.</p></div>'
                     )
                     return
 
@@ -721,11 +738,12 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                     for row, feas in filtered_pairs:
                         prod = clean_val(row.get("Produit final")) or "Sans nom"
                         cas = clean_val(row.get("Numéro CAS"))
+                        smi = clean_val(row.get("SMILES"))
                         rx1, rx2 = clean_val(row.get("Réaction 1")), clean_val(row.get("Réaction 2"))
                         rdt = clean_val(row.get("Rendement"))
                         formule = clean_val(row.get("Formule brute & masse"))
                         reas = [clean_val(row.get(f"Réactifs {i}")) for i in range(1, 5) if clean_val(row.get(f"Réactifs {i}"))]
-                        img_2d = _fast_card_2d_url(cas, prod)
+                        img_2d = _fast_card_2d_url(cas, prod, smiles=smi)
                         is_fav = prod in favs
 
                         card_cls = "mol-card mol-card-missing" if feas["has_missing"] else "mol-card"
@@ -752,7 +770,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                                 fav_cls = "fav-btn is-fav" if is_fav else "fav-btn"
                                 fav_btn = ui.element("button").classes(fav_cls).props(
                                     'title="Ajouter / Retirer des favoris"'
-                                ).on("click.stop", lambda _e, p=prod: (toggle_favorite(current_username(), p), refresh_grid()))
+                                ).on("click.stop", lambda _e, p=prod, lab=active_lid: (toggle_favorite(current_username(), p, lab_id=lab), refresh_grid()))
                                 with fav_btn:
                                     safe_html("★" if is_fav else "☆")
 
@@ -798,15 +816,15 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         return refresh_grid
 
     # ------------------------------------------------------------------
-    # ONGLET 5 : NOUVELLE FICHE (AUTO-REMPLISSAGE PUBCHEM + PUBLICATION DIRECTE SUPER-ADMIN)
+    # ONGLET 5 : NOUVELLE FICHE (AUTO-REMPLISSAGE PUBCHEM + SMILES)
     # ------------------------------------------------------------------
     def render_proposal_tab():
-        auth_u = app_state.get("auth_user") or {}
-        is_super = auth_u.get("role") == "superadmin"
+        lab_role = str(app_state.get("lab_role") or "")
+        is_direct_allowed = lab_role in ("owner", "admin")
 
         with ui.element("div").classes("hud-card"):
-            kicker_txt = "CONTRIBUTION R&amp;D · PUBLICATION DIRECTE SUPER-ADMIN" if is_super else "CONTRIBUTION R&amp;D · EXTRACTION PUBCHEM"
-            title_txt = "Ajouter ou Proposer une Fiche de Synthèse" if is_super else "Proposer une Nouvelle Fiche de Synthèse"
+            kicker_txt = "CONTRIBUTION R&amp;D · PUBLICATION DIRECTE" if is_direct_allowed else "CONTRIBUTION R&amp;D · EXTRACTION PUBCHEM"
+            title_txt = "Ajouter ou Proposer une Fiche de Synthèse" if is_direct_allowed else "Proposer une Nouvelle Fiche de Synthèse"
             safe_html(
                 f'<div class="section-kicker">{kicker_txt}</div>'
                 f'<h2>{title_txt}</h2>'
@@ -819,6 +837,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
 
             with ui.element("div").classes("form-grid-2"):
                 in_prod = ui.input(label="Produit final *").props("outlined dense")
+                in_smiles = ui.input(label="SMILES (optionnel · ChemStudio)", placeholder="Ex : CC(=O)Oc1ccccc1C(=O)O").props("outlined dense")
                 in_rdt = ui.input(label="Rendement de référence", placeholder="Ex : 78 %").props("outlined dense")
                 in_rx1 = ui.input(label="Réaction 1 *", placeholder="Ex : Estérification de Fischer").props("outlined dense")
                 in_rx2 = ui.input(label="Réaction 2 (optionnel)").props("outlined dense")
@@ -829,8 +848,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 in_form = ui.input(label="Formule brute & masse").props("outlined dense")
                 in_etat = ui.input(label="État physique & densité").props("outlined dense")
                 in_rarete = ui.input(label="Rareté & Coût").props("outlined dense")
-                in_stock = ui.input(label="Conditions de stockage").props("outlined dense")
 
+            in_stock = ui.input(label="Conditions de stockage").props("outlined dense").style("margin-top:12px;width:100%;")
             in_sgh = ui.select(
                 SGH_OPTIONS, multiple=True, value=[], label="Pictogrammes de danger SGH"
             ).props("outlined dense use-chips").style("margin-top:12px;width:100%;")
@@ -840,9 +859,9 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 in_comm = ui.textarea(label="Commentaire / Notes R&D").props("outlined rows=3")
 
             direct_publish_chk = None
-            if is_super:
+            if is_direct_allowed:
                 direct_publish_chk = ui.checkbox(
-                    "Publier directement dans le Catalogue (sans passer par la modération)",
+                    "Publier directement dans le Catalogue du laboratoire (sans passer par la modération)",
                     value=True,
                 ).style("margin-top:14px;")
 
@@ -853,16 +872,16 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                     return
                 ui.notify(f"Interrogation PubChem pour {cas_val}...", type="info")
                 res = await run.io_bound(fetch_full_pubchem_by_cas, cas_val)
-                if not res:
+                if not isinstance(res, dict):
                     ui.notify("Composé introuvable sur PubChem pour ce CAS.", type="negative")
                     return
                 if not clean_val(in_prod.value) and res.get("titre"):
-                    in_prod.value = res["titre"]
-                in_form.value = res.get("formule", "")
-                in_etat.value = res.get("etat", "")
-                in_rarete.value = res.get("rarete", "")
-                in_stock.value = res.get("stockage", "")
-                in_sgh.value = res.get("pictos", [])
+                    in_prod.value = str(res["titre"])
+                in_form.value = str(res.get("formule", ""))
+                in_etat.value = str(res.get("etat", ""))
+                in_rarete.value = str(res.get("rarete", ""))
+                in_stock.value = str(res.get("stockage", ""))
+                in_sgh.value = list(res.get("pictos") or [])
                 ui.notify("Propriétés physico-chimiques extraites avec succès.", type="positive")
 
             def apply_external_prefill(cas_val: str = "", name_val: str = "", smiles_note: str = ""):
@@ -871,8 +890,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 if clean_val(name_val):
                     in_prod.value = clean_val(name_val)
                 if clean_val(smiles_note):
-                    prev = clean_val(in_comm.value)
-                    in_comm.value = f"{prev}\nSMILES : {clean_val(smiles_note)}".strip()
+                    in_smiles.value = clean_val(smiles_note)
 
             prefill_bridge["fn"] = apply_external_prefill
 
@@ -880,7 +898,9 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 if not clean_val(in_prod.value) or not clean_val(in_rx1.value):
                     ui.notify("Les champs Produit final et Réaction 1 sont obligatoires.", type="warning")
                     return
-                sgh_str = ", ".join([x.split(" - ")[0] for x in (in_sgh.value or [])])
+                raw_sgh_val = in_sgh.value
+                sgh_items = raw_sgh_val if isinstance(raw_sgh_val, list) else []
+                sgh_str = ", ".join([str(x).split(" - ")[0] for x in sgh_items])
                 values_16 = [
                     clean_val(in_prod.value),
                     clean_val(in_rx1.value),
@@ -899,15 +919,17 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                     clean_val(in_rarete.value),
                     clean_val(in_stock.value),
                 ]
+                smi_clean = clean_val(in_smiles.value)
                 actor = str(app_state.get("username", "chercheur"))
-                if is_super and direct_publish_chk is not None and bool(direct_publish_chk.value):
-                    insert_direct_synthese(values_16, admin_username=actor)
+                active_lid = cur_lab_id()
+                if is_direct_allowed and direct_publish_chk is not None and bool(direct_publish_chk.value):
+                    insert_direct_synthese(values_16, admin_username=actor, lab_id=active_lid, smiles=smi_clean)
                     ui.notify(f"Fiche « {clean_val(in_prod.value)} » publiée directement dans le Catalogue !", type="positive")
                 else:
-                    insert_pending_synthese(values_16, author_username=actor)
+                    insert_pending_synthese(values_16, author_username=actor, lab_id=active_lid, smiles=smi_clean)
                     ui.notify(f"Fiche « {clean_val(in_prod.value)} » envoyée en modération !", type="positive")
 
-                for fld in (in_cas, in_prod, in_rdt, in_rx1, in_rx2, in_rea1, in_rea2, in_rea3, in_rea4, in_form, in_etat, in_rarete, in_stock, in_cond, in_comm):
+                for fld in (in_cas, in_prod, in_smiles, in_rdt, in_rx1, in_rx2, in_rea1, in_rea2, in_rea3, in_rea4, in_form, in_etat, in_rarete, in_stock, in_cond, in_comm):
                     fld.value = ""
                 in_sgh.value = []
                 if callable(on_data_changed):
@@ -916,7 +938,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             btn_fetch.on("click", on_pubchem_fill)
 
             with ui.element("div").style("display:flex;justify-content:flex-end;margin-top:18px;"):
-                btn_lbl = "Enregistrer / Publier la fiche" if is_super else "Soumettre la fiche en modération"
+                btn_lbl = "Enregistrer / Publier la fiche" if is_direct_allowed else "Soumettre la fiche en modération"
                 _btn(
                     btn_lbl,
                     classes="glass-btn glass-btn-accent",

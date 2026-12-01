@@ -22,7 +22,7 @@ from database import (
 from theme import safe_html
 
 STATUTS_ESSAI = ["Validé", "En cours", "À optimiser", "Échec"]
-MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024  # 3 Mo max pour garder SQLite et GitHub rapides
+MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024  # 3 Mo max pour la persistance en base
 
 
 def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str = "", props: str = ""):
@@ -38,13 +38,18 @@ def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str 
     return el
 
 
-def _compute_stoich_data(row: dict[str, Any], target_mass_g: float, eq_list: list[float]) -> dict[str, Any]:
+def _compute_stoich_data(
+    row: dict[str, Any],
+    target_mass_g: float,
+    eq_list: list[float],
+    lab_id: int | None = None,
+) -> dict[str, Any]:
     prod = clean_val(row.get("Produit final"))
     cas = clean_val(row.get("Numéro CAS"))
     formule = clean_val(row.get("Formule brute & masse"))
     mw_prod = get_molecular_weight(cas or prod, fallback_str=formule)
     n_target = (target_mass_g / mw_prod) if (mw_prod and mw_prod > 0) else None
-    inv_map = get_inventory_map()
+    inv_map = get_inventory_map(lab_id=lab_id)
 
     items: list[dict[str, Any]] = []
     for idx in range(1, 5):
@@ -77,6 +82,13 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
     with confirm_dialog:
         confirm_body = ui.element("div").classes("cb-confirm-card")
 
+    def cur_lab_id() -> int | None:
+        lid = app_state.get("lab_id")
+        return int(lid) if lid is not None else None
+
+    def is_readonly() -> bool:
+        return str(app_state.get("lab_role") or "") == "viewer"
+
     def open_confirm_delete(label_name: str, on_confirm):
         confirm_body.clear()
         with confirm_body:
@@ -95,7 +107,8 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
         confirm_dialog.open()
 
     def render_labo_tab():
-        all_rows = get_all_syntheses()
+        readonly = is_readonly()
+        all_rows = get_all_syntheses(lab_id=cur_lab_id())
         rows_by_name = {clean_val(r.get("Produit final")): r for r in all_rows if clean_val(r.get("Produit final"))}
         prod_names = list(rows_by_name.keys())
 
@@ -109,16 +122,21 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
         def current_user() -> str:
             return str(app_state.get("username", "chercheur"))
 
-        def is_superadmin() -> bool:
-            auth_u = app_state.get("auth_user") or {}
-            return auth_u.get("role") == "superadmin"
+        def is_lab_manager() -> bool:
+            return str(app_state.get("lab_role") or "") in ("owner", "admin")
 
-        with ui.element("div").classes("modal-grid").style("margin-bottom:20px;"):
+        in_op: Any = None
+        in_cible: Any = None
+        in_m_theo: Any = None
+        in_qtes: Any = None
+
+        grid_cls = "" if readonly else "modal-grid"
+        with ui.element("div").classes(grid_cls).style("margin-bottom:20px;"):
             with ui.element("div").classes("hud-card"):
                 safe_html(
                     '<div class="section-kicker">STŒCHIOMÉTRIE AUTOMATIQUE</div>'
                     '<h2>Calculateur de Paillasse</h2>'
-                    '<p class="muted-text" style="margin-bottom:14px;">Sélectionnez une synthèse du catalogue et la masse cible souhaitée : ChemBase calcule les masses (g), volumes (mL) et permet de déduire les réactifs du stock.</p>'
+                    '<p class="muted-text" style="margin-bottom:14px;">Sélectionnez une synthèse du catalogue et la masse cible souhaitée : ChemBase calcule les masses (g) et volumes (mL) à engager.</p>'
                 )
 
                 with ui.element("div").classes("form-grid-2"):
@@ -144,123 +162,126 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
 
                 stoich_slot = ui.element("div").style("margin-top:14px;")
 
-            with ui.element("div").classes("hud-card"):
-                safe_html(
-                    '<div class="section-kicker">CAHIER DE LABORATOIRE · TRAÇABILITÉ NOMINATIVE</div>'
-                    '<h2>Archiver un Essai de Synthèse</h2>'
-                )
-
-                with ui.element("div").classes("form-grid-2"):
-                    in_date = ui.input(label="Date de l'essai", value=datetime.now().strftime("%Y-%m-%d")).props("outlined dense")
-                    in_op = ui.input(label="Opérateur (verrouillé)", value=current_user()).props("outlined dense readonly")
-                    in_cible = ui.input(label="Produit synthétisé *", value=prod_names[0] if prod_names else "").props("outlined dense")
-                    in_statut = ui.select(STATUTS_ESSAI, value="Validé", label="Statut de l'essai").props("outlined dense")
-                    in_m_theo = ui.number(label="Masse théorique (g)", value=5.0, min=0.01, step=0.1, format="%.2f").props("outlined dense")
-                    in_m_obt = ui.number(label="Masse obtenue (g)", value=3.8, min=0.0, step=0.1, format="%.2f").props("outlined dense")
-
-                in_qtes = ui.input(label="Quantités engagées (auto-rempli par le calculateur)").props("outlined dense").style("margin-top:10px;width:100%;")
-                in_obs = ui.textarea(label="Observations, CCM, RMN, point de fusion...").props("outlined rows=2").style("margin-top:10px;width:100%;")
-
-                yield_live_slot = ui.element("div").style("margin-top:10px;")
-
-                def update_live_yield():
-                    mt = float(in_m_theo.value or 0.0)
-                    mo = float(in_m_obt.value or 0.0)
-                    rdt = (mo / mt * 100.0) if mt > 0 else 0.0
-                    col = "var(--accent)" if rdt >= 70 else ("var(--warn)" if rdt >= 40 else "var(--danger)")
-                    yield_live_slot.clear()
-                    with yield_live_slot:
-                        safe_html(
-                            f'<div class="detail-box" style="margin-bottom:0;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">'
-                            f'<span class="muted-small">Rendement réel calculé</span>'
-                            f'<strong style="font-family:\'JetBrains Mono\',monospace;font-size:1.15rem;color:{col};">{rdt:.1f} %</strong>'
-                            f'</div>'
-                        )
-
-                in_m_theo.on_value_change(lambda _e: update_live_yield())
-                in_m_obt.on_value_change(lambda _e: update_live_yield())
-                update_live_yield()
-
-                upload_status = ui.element("div").style("margin-top:8px;")
-
-                async def handle_upload(e):
-                    try:
-                        if hasattr(e, "file"):
-                            orig_name = str(e.file.name)
-                            raw_bytes = await e.file.read()
-                            mime_type = getattr(e.file, "content_type", "") or ""
-                        else:
-                            orig_name = str(getattr(e, "name", "spectre.bin"))
-                            raw_bytes = e.content.read()
-                            mime_type = str(getattr(e, "type", "") or "")
-
-                        if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
-                            ui.notify("Fichier trop volumineux (maximum 3 Mo pour la persistance SQLite / Render).", type="negative")
-                            return
-
-                        final_mime = mime_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
-                        calc_state["uploaded_name"] = orig_name
-                        calc_state["uploaded_mime"] = final_mime
-                        calc_state["uploaded_bytes"] = bytes(raw_bytes)
-                        size_kb = len(raw_bytes) / 1024.0
-                        upload_status.clear()
-                        with upload_status:
-                            safe_html(
-                                f'<span class="stock-pill stock-ok">Stocké dans SQLite : {html.escape(orig_name)} ({size_kb:.0f} Ko)</span>'
-                            )
-                    except Exception as ex:
-                        ui.notify(f"Erreur lors de l'import : {ex}", type="negative")
-
-                ui.upload(
-                    label="Joindre un spectre / CCM / PDF (max 3 Mo · persistant SQLite)",
-                    auto_upload=True,
-                    max_files=1,
-                    max_file_size=MAX_ATTACHMENT_BYTES,
-                    on_upload=handle_upload,
-                ).props("flat bordered color=cyan").style("margin-top:10px;width:100%;")
-
-                def save_entry(_e=None):
-                    cible = clean_val(in_cible.value)
-                    if not cible:
-                        ui.notify("Indiquez le produit synthétisé.", type="warning")
-                        return
-                    mt = float(in_m_theo.value or 0.0)
-                    mo = float(in_m_obt.value or 0.0)
-                    rdt_reel = (mo / mt * 100.0) if mt > 0 else 0.0
-                    ref_row = rows_by_name.get(cible, {})
-                    rdt_theo = clean_val(ref_row.get("Rendement")) or "N/A"
-                    op_locked = current_user()
-
-                    insert_labo_entry(
-                        date_essai=clean_val(in_date.value) or datetime.now().strftime("%Y-%m-%d"),
-                        operateur=op_locked,
-                        produit_cible=cible,
-                        quantites_engagees=clean_val(in_qtes.value) or "Non précisé",
-                        masse_theorique=mt,
-                        masse_obtenue=mo,
-                        rendement_reel=rdt_reel,
-                        rendement_theorique=rdt_theo,
-                        statut=in_statut.value or "Validé",
-                        observations=clean_val(in_obs.value),
-                        attachment_name=str(calc_state["uploaded_name"]),
-                        attachment_mime=str(calc_state["uploaded_mime"]),
-                        attachment_data=calc_state["uploaded_bytes"],
+            if not readonly:
+                with ui.element("div").classes("hud-card"):
+                    safe_html(
+                        '<div class="section-kicker">CAHIER DE LABORATOIRE · TRAÇABILITÉ NOMINATIVE</div>'
+                        '<h2>Archiver un Essai de Synthèse</h2>'
                     )
-                    calc_state["uploaded_name"] = ""
-                    calc_state["uploaded_mime"] = ""
-                    calc_state["uploaded_bytes"] = None
-                    upload_status.clear()
-                    in_obs.value = ""
-                    ui.notify(f"Essai « {cible} » ({rdt_reel:.1f} %) archivé sous {op_locked}.", type="positive")
-                    refresh_history()
-                    if callable(on_data_changed):
-                        on_data_changed()
 
-                with ui.element("div").style("display:flex;justify-content:flex-end;margin-top:14px;"):
-                    _btn("Archiver l'essai", classes="glass-btn glass-btn-accent", style="padding:9px 20px;", on_click=save_entry)
+                    with ui.element("div").classes("form-grid-2"):
+                        in_date = ui.input(label="Date de l'essai", value=datetime.now().strftime("%Y-%m-%d")).props("outlined dense")
+                        in_op = ui.input(label="Opérateur (verrouillé)", value=current_user()).props("outlined dense readonly")
+                        in_cible = ui.input(label="Produit synthétisé *", value=prod_names[0] if prod_names else "").props("outlined dense")
+                        in_statut = ui.select(STATUTS_ESSAI, value="Validé", label="Statut de l'essai").props("outlined dense")
+                        in_m_theo = ui.number(label="Masse théorique (g)", value=5.0, min=0.01, step=0.1, format="%.2f").props("outlined dense")
+                        in_m_obt = ui.number(label="Masse obtenue (g)", value=3.8, min=0.0, step=0.1, format="%.2f").props("outlined dense")
+
+                    in_qtes = ui.input(label="Quantités engagées (auto-rempli par le calculateur)").props("outlined dense").style("margin-top:10px;width:100%;")
+                    in_obs = ui.textarea(label="Observations, CCM, RMN, point de fusion...").props("outlined rows=2").style("margin-top:10px;width:100%;")
+
+                    yield_live_slot = ui.element("div").style("margin-top:10px;")
+
+                    def update_live_yield():
+                        mt = float(in_m_theo.value or 0.0)
+                        mo = float(in_m_obt.value or 0.0)
+                        rdt = (mo / mt * 100.0) if mt > 0 else 0.0
+                        col = "var(--accent)" if rdt >= 70 else ("var(--warn)" if rdt >= 40 else "var(--danger)")
+                        yield_live_slot.clear()
+                        with yield_live_slot:
+                            safe_html(
+                                f'<div class="detail-box" style="margin-bottom:0;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">'
+                                f'<span class="muted-small">Rendement réel calculé</span>'
+                                f'<strong style="font-family:\'JetBrains Mono\',monospace;font-size:1.15rem;color:{col};">{rdt:.1f} %</strong>'
+                                f'</div>'
+                            )
+
+                    in_m_theo.on_value_change(lambda _e: update_live_yield())
+                    in_m_obt.on_value_change(lambda _e: update_live_yield())
+                    update_live_yield()
+
+                    upload_status = ui.element("div").style("margin-top:8px;")
+
+                    async def handle_upload(e):
+                        try:
+                            if hasattr(e, "file"):
+                                orig_name = str(e.file.name)
+                                raw_bytes = await e.file.read()
+                                mime_type = getattr(e.file, "content_type", "") or ""
+                            else:
+                                orig_name = str(getattr(e, "name", "spectre.bin"))
+                                raw_bytes = e.content.read()
+                                mime_type = str(getattr(e, "type", "") or "")
+
+                            if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+                                ui.notify("Fichier trop volumineux (maximum 3 Mo).", type="negative")
+                                return
+
+                            final_mime = mime_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+                            calc_state["uploaded_name"] = orig_name
+                            calc_state["uploaded_mime"] = final_mime
+                            calc_state["uploaded_bytes"] = bytes(raw_bytes)
+                            size_kb = len(raw_bytes) / 1024.0
+                            upload_status.clear()
+                            with upload_status:
+                                safe_html(
+                                    f'<span class="stock-pill stock-ok">Pièce jointe prête : {html.escape(orig_name)} ({size_kb:.0f} Ko)</span>'
+                                )
+                        except Exception as ex:
+                            ui.notify(f"Erreur lors de l'import : {ex}", type="negative")
+
+                    ui.upload(
+                        label="Joindre un spectre / CCM / PDF (max 3 Mo)",
+                        auto_upload=True,
+                        max_files=1,
+                        max_file_size=MAX_ATTACHMENT_BYTES,
+                        on_upload=handle_upload,
+                    ).props("flat bordered color=cyan").style("margin-top:10px;width:100%;")
+
+                    def save_entry(_e=None):
+                        cible = clean_val(in_cible.value)
+                        if not cible:
+                            ui.notify("Indiquez le produit synthétisé.", type="warning")
+                            return
+                        mt = float(in_m_theo.value or 0.0)
+                        mo = float(in_m_obt.value or 0.0)
+                        rdt_reel = (mo / mt * 100.0) if mt > 0 else 0.0
+                        ref_row = rows_by_name.get(cible, {})
+                        rdt_theo = clean_val(ref_row.get("Rendement")) or "N/A"
+                        op_locked = current_user()
+
+                        insert_labo_entry(
+                            date_essai=clean_val(in_date.value) or datetime.now().strftime("%Y-%m-%d"),
+                            operateur=op_locked,
+                            produit_cible=cible,
+                            quantites_engagees=clean_val(in_qtes.value) or "Non précisé",
+                            masse_theorique=mt,
+                            masse_obtenue=mo,
+                            rendement_reel=rdt_reel,
+                            rendement_theorique=rdt_theo,
+                            statut=str(in_statut.value or "Validé"),
+                            observations=clean_val(in_obs.value),
+                            attachment_name=str(calc_state["uploaded_name"]),
+                            attachment_mime=str(calc_state["uploaded_mime"]),
+                            attachment_data=calc_state["uploaded_bytes"],
+                            lab_id=cur_lab_id(),
+                        )
+                        calc_state["uploaded_name"] = ""
+                        calc_state["uploaded_mime"] = ""
+                        calc_state["uploaded_bytes"] = None
+                        upload_status.clear()
+                        in_obs.value = ""
+                        ui.notify(f"Essai « {cible} » ({rdt_reel:.1f} %) archivé sous {op_locked}.", type="positive")
+                        refresh_history()
+                        if callable(on_data_changed):
+                            on_data_changed()
+
+                    with ui.element("div").style("display:flex;justify-content:flex-end;margin-top:14px;"):
+                        _btn("Archiver l'essai", classes="glass-btn glass-btn-accent", style="padding:9px 20px;", on_click=save_entry)
 
         async def update_stoich(_e=None):
-            fresh_rows = get_all_syntheses()
+            active_lid = cur_lab_id()
+            fresh_rows = get_all_syntheses(lab_id=active_lid)
             rows_by_name.clear()
             for r in fresh_rows:
                 pn = clean_val(r.get("Produit final"))
@@ -274,7 +295,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
             if not row or not isinstance(p_name, str):
                 stoich_slot.clear()
                 with stoich_slot:
-                    safe_html('<span class="muted-small">Aucune synthèse sélectionnée.</span>')
+                    safe_html('<span class="muted-small">Aucune synthèse disponible dans ce laboratoire.</span>')
                 return
 
             target_g = float(in_target_g.value or 1.0)
@@ -288,18 +309,21 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                     '<div class="skeleton-box" style="height:48px;"></div>'
                 )
 
-            res = await run.io_bound(_compute_stoich_data, row, target_g, eqs)
+            res = await run.io_bound(_compute_stoich_data, row, target_g, eqs, active_lid)
             calc_state["last_items"] = res["items"]
 
-            in_cible.value = p_name
-            in_m_theo.value = target_g
+            if in_cible is not None:
+                in_cible.value = p_name
+            if in_m_theo is not None:
+                in_m_theo.value = target_g
             summary_parts = []
             for it in res["items"]:
                 if it["mass_g"] is not None:
                     summary_parts.append(f"{it['nom']}: {it['mass_g']:.2f} g ({it['vol_ml']:.2f} mL)")
                 else:
                     summary_parts.append(f"{it['nom']} ({it['eq']:g} éq)")
-            in_qtes.value = " | ".join(summary_parts)
+            if in_qtes is not None:
+                in_qtes.value = " | ".join(summary_parts)
 
             stoich_slot.clear()
             with stoich_slot:
@@ -330,30 +354,31 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                     )
                 safe_html("".join(rows_html))
 
-                def deduct_all(_ev=None):
-                    op_name = current_user()
-                    motif_s = f"Synthèse {p_name} ({target_g:g} g)"
-                    deducted = 0
-                    for it in calc_state["last_items"]:
-                        if it["mass_g"] and it["mass_g"] > 0:
-                            if deduct_inventory_by_name(it["nom"], it["mass_g"], operator=op_name, motif=motif_s):
-                                deducted += 1
-                    if deducted > 0:
-                        ui.notify(f"{deducted} réactif(s) déduit(s) de l'inventaire sous {op_name}.", type="positive")
-                        if callable(on_data_changed):
-                            on_data_changed()
-                        ui.timer(0.05, update_stoich, once=True)
-                    else:
-                        ui.notify("Aucun réactif déductible trouvé dans l'inventaire.", type="warning")
+                if not readonly:
+                    def deduct_all(_ev=None):
+                        op_name = current_user()
+                        motif_s = f"Synthèse {p_name} ({target_g:g} g)"
+                        deducted = 0
+                        for it in calc_state["last_items"]:
+                            if it["mass_g"] and it["mass_g"] > 0:
+                                if deduct_inventory_by_name(it["nom"], it["mass_g"], operator=op_name, motif=motif_s, lab_id=cur_lab_id()):
+                                    deducted += 1
+                        if deducted > 0:
+                            ui.notify(f"{deducted} réactif(s) déduit(s) de l'inventaire sous {op_name}.", type="positive")
+                            if callable(on_data_changed):
+                                on_data_changed()
+                            ui.timer(0.05, update_stoich, once=True)
+                        else:
+                            ui.notify("Aucun réactif déductible trouvé dans l'inventaire.", type="warning")
 
-                with ui.element("div").style("display:flex;justify-content:flex-end;margin-top:10px;"):
-                    _btn("Déduire ces réactifs du stock", on_click=deduct_all)
+                    with ui.element("div").style("display:flex;justify-content:flex-end;margin-top:10px;"):
+                        _btn("Déduire ces réactifs du stock", on_click=deduct_all)
 
         for ctrl in (sel_prod, in_target_g, eq1, eq2, eq3, eq4):
             ctrl.on_value_change(update_stoich)
 
         def select_product_from_fiche(prod_name: str):
-            fresh_rows = get_all_syntheses()
+            fresh_rows = get_all_syntheses(lab_id=cur_lab_id())
             rows_by_name.clear()
             for r in fresh_rows:
                 pn = clean_val(r.get("Produit final"))
@@ -364,9 +389,10 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
             if prod_name in rows_by_name:
                 sel_prod.value = prod_name
                 ui.timer(0.05, update_stoich, once=True)
-            else:
+            elif in_cible is not None:
                 in_cible.value = prod_name
-            in_op.value = current_user()
+            if in_op is not None:
+                in_op.value = current_user()
 
         select_bridge["fn"] = select_product_from_fiche
 
@@ -374,10 +400,12 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
         history_slot = ui.element("div")
 
         def refresh_history():
+            active_lid = cur_lab_id()
             me = current_user()
-            me_super = is_superadmin()
-            in_op.value = me
-            entries = get_all_labo_entries()
+            me_mgr = is_lab_manager()
+            if in_op is not None:
+                in_op.value = me
+            entries = get_all_labo_entries(lab_id=active_lid)
 
             is_dark = bool(app_state.get("dark", True))
             ax_txt = "#94a3b8" if is_dark else "#475569"
@@ -460,15 +488,16 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                         )
 
                 if not entries:
-                    safe_html('<div class="hud-card"><p class="muted-text">Aucun essai enregistré pour le moment. Utilisez le formulaire ci-dessus pour archiver votre première synthèse.</p></div>')
+                    safe_html('<div class="hud-card"><p class="muted-text">Aucun essai enregistré dans ce laboratoire pour le moment.</p></div>')
                     return
 
+                lab_q = f"?lab_id={active_lid}" if active_lid is not None else ""
                 with ui.element("div").style("display:flex;flex-direction:column;gap:10px;"):
                     for ent in entries:
                         ent_id = int(ent["id"])
                         cible_lbl = clean_val(ent.get("produit_cible")) or f"Essai #{ent_id}"
                         op_entry = clean_val(ent.get("operateur"))
-                        can_delete = me_super or (op_entry.lower() == me.lower())
+                        can_delete = (not readonly) and (me_mgr or (op_entry.lower() == me.lower()))
                         st_v = clean_val(ent.get("statut"))
                         st_cls = "stock-ok" if st_v == "Validé" else ("stock-empty" if st_v == "Échec" else "stock-low")
 
@@ -476,17 +505,17 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                         att_lbl = clean_val(ent.get("attachment_name")) or "Pièce jointe"
                         att_link = (
                             f'<a class="glass-btn" style="text-decoration:none;padding:4px 10px;font-size:0.74rem;" '
-                            f'href="/api/labo/attachment/{ent_id}" target="_blank" title="{html.escape(att_lbl)}">Pièce jointe ↗</a>'
+                            f'href="/api/labo/attachment/{ent_id}{lab_q}" target="_blank" title="{html.escape(att_lbl)}">Pièce jointe ↗</a>'
                             if has_attachment
                             else ""
                         )
-                        print_link = f'<a class="glass-btn" style="text-decoration:none;padding:4px 10px;font-size:0.74rem;" href="/api/print/labo/{ent_id}" target="_blank">Imprimer / PDF</a>'
+                        print_link = f'<a class="glass-btn" style="text-decoration:none;padding:4px 10px;font-size:0.74rem;" href="/api/print/labo/{ent_id}{lab_q}" target="_blank">Imprimer / PDF</a>'
                         obs_txt = clean_val(ent.get("observations"))
                         obs_html = f'<div class="muted-small" style="margin-top:4px;color:var(--txt);">Notes : {html.escape(obs_txt)}</div>' if obs_txt else ""
 
-                        def ask_del_entry(_e=None, i=ent_id, lbl=cible_lbl):
+                        def ask_del_entry(_e=None, i=ent_id, lbl=cible_lbl, lab=active_lid):
                             def do_del():
-                                delete_labo_entry(i, actor_username=current_user())
+                                delete_labo_entry(i, actor_username=current_user(), lab_id=lab)
                                 ui.notify(f"Essai « {lbl} » supprimé.", type="warning")
                                 refresh_history()
                                 if callable(on_data_changed):

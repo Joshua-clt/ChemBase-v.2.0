@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import html
 import os
+import secrets
 import threading
 import time
 import urllib.parse
@@ -25,17 +26,20 @@ from chem_data import (
 from database import (
     authenticate_user_checked,
     change_own_password,
+    create_lab,
     get_all_inventory,
     get_all_labo_entries,
     get_all_syntheses,
-    get_api_key,
-    get_lab_registration_settings,
+    get_lab_by_api_key,
     get_labo_attachment,
+    get_membership,
     get_user_by_username,
+    get_user_labs,
     init_db,
+    join_lab_by_code,
     log_activity,
     read_db_status,
-    register_researcher,
+    register_user_account,
     request_password_reset,
 )
 from theme import LOGO_SVG, THEME_TOGGLE_SVGS, inject_theme, safe_html
@@ -50,9 +54,19 @@ os.makedirs(IMAGES_DIR, exist_ok=True)
 os.makedirs(LABO_FILES_DIR, exist_ok=True)
 
 IS_RENDER = os.environ.get("RENDER") is not None
-STORAGE_SECRET = os.environ.get("STORAGE_SECRET", "chembase-swiss-biotech-2026")
+STORAGE_SECRET = (
+    os.environ.get("STORAGE_SECRET")
+    or (secrets.token_hex(32) if IS_RENDER else "chembase-local-dev-secret-2026")
+)
 SESSION_COOKIE_NAME = "cb_auth"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+
+LAB_ROLE_LABELS = {
+    "owner": "Fondateur",
+    "admin": "Responsable",
+    "member": "Chercheur",
+    "viewer": "Lecteur",
+}
 
 init_db()
 
@@ -88,21 +102,27 @@ def _verify_token(purpose: str, token: str) -> str | None:
         return None
 
 
-def _get_authenticated_username(request: Request) -> str | None:
+def _get_authenticated_user(request: Request) -> dict[str, Any] | None:
     cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "")
     uname = _verify_token("session", cookie_val)
     if not uname:
         return None
-    return uname if get_user_by_username(uname) else None
+    return get_user_by_username(uname)
 
 
-def _has_valid_api_key_or_session(request: Request) -> bool:
+def _resolve_api_lab(request: Request, requested_lab_id: int | None = None) -> dict[str, Any] | None:
     provided = clean_val(request.headers.get("X-API-Key"))
     if provided:
-        expected_key, _from_env = get_api_key()
-        if expected_key and hmac.compare_digest(provided, expected_key):
-            return True
-    return _get_authenticated_username(request) is not None
+        return get_lab_by_api_key(provided)
+    user = _get_authenticated_user(request)
+    if not user:
+        return None
+    labs = get_user_labs(int(user["id"]))
+    if not labs:
+        return None
+    if requested_lab_id is not None:
+        return next((lb for lb in labs if int(lb["id"]) == int(requested_lab_id)), None)
+    return labs[0]
 
 
 def _unauthorized_html() -> HTMLResponse:
@@ -138,6 +158,7 @@ def clear_session_cookie():
     resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return resp
 
+
 _LAST_STUDIO_WAKE = 0.0
 
 
@@ -163,12 +184,14 @@ def _wake_chemstudio_async():
 @app.get("/api/ping")
 def api_ping():
     return JSONResponse(content={"ok": True, "app": "ChemBase"})
+
+
 # ------------------------------------------------------------------
-# ROUTES PROTÉGÉES (3D, ÉTIQUETTES, IMPRESSION PDF, PIÈCES JOINTES & API)
+# ROUTES PROTÉGÉES ET ISOLÉES PAR LABORATOIRE
 # ------------------------------------------------------------------
 @app.get("/api/3d", response_class=HTMLResponse)
 def serve_3d_viewer(request: Request, cas: str = "", dark: int = 1):
-    if not _get_authenticated_username(request):
+    if not _get_authenticated_user(request):
         return _unauthorized_html()
     return HTMLResponse(content=build_3dmol_html(cas, dark_mode=bool(dark)))
 
@@ -183,8 +206,8 @@ def serve_bottle_label(
     stockage: str = "",
     op: str = "chercheur",
 ):
-    uname = _get_authenticated_username(request)
-    if not uname:
+    user = _get_authenticated_user(request)
+    if not user:
         return _unauthorized_html()
     return HTMLResponse(
         content=generate_bottle_label_html(
@@ -193,36 +216,78 @@ def serve_bottle_label(
             formule=formule,
             pictos=pictos,
             stockage=stockage,
-            operateur=op or uname,
+            operateur=op or str(user["username"]),
         )
     )
 
 
 @app.get("/api/print/fiche/{synth_id}", response_class=HTMLResponse)
-def serve_print_fiche(request: Request, synth_id: int):
-    if not _get_authenticated_username(request):
+def serve_print_fiche(request: Request, synth_id: int, lab_id: int | None = None):
+    user = _get_authenticated_user(request)
+    if not user:
         return _unauthorized_html()
-    row = next((r for r in get_all_syntheses() if int(r["id"]) == int(synth_id)), None)
+    uid = int(user["id"])
+    labs_to_check: list[int] = []
+    if lab_id is not None:
+        if not get_membership(uid, int(lab_id)):
+            return _unauthorized_html()
+        labs_to_check = [int(lab_id)]
+    else:
+        labs_to_check = [int(lb["id"]) for lb in get_user_labs(uid)]
+
+    row = None
+    for lid in labs_to_check:
+        row = next((r for r in get_all_syntheses(lab_id=lid) if int(r["id"]) == int(synth_id)), None)
+        if row:
+            break
     if not row:
         return HTMLResponse(content="<html><body><h3>Fiche introuvable.</h3></body></html>", status_code=404)
     return HTMLResponse(content=generate_molecule_html(row).decode("utf-8"))
 
 
 @app.get("/api/print/labo/{entry_id}", response_class=HTMLResponse)
-def serve_print_labo(request: Request, entry_id: int):
-    if not _get_authenticated_username(request):
+def serve_print_labo(request: Request, entry_id: int, lab_id: int | None = None):
+    user = _get_authenticated_user(request)
+    if not user:
         return _unauthorized_html()
-    entry = next((e for e in get_all_labo_entries() if int(e["id"]) == int(entry_id)), None)
+    uid = int(user["id"])
+    labs_to_check: list[int] = []
+    if lab_id is not None:
+        if not get_membership(uid, int(lab_id)):
+            return _unauthorized_html()
+        labs_to_check = [int(lab_id)]
+    else:
+        labs_to_check = [int(lb["id"]) for lb in get_user_labs(uid)]
+
+    entry = None
+    for lid in labs_to_check:
+        entry = next((e for e in get_all_labo_entries(lab_id=lid) if int(e["id"]) == int(entry_id)), None)
+        if entry:
+            break
     if not entry:
         return HTMLResponse(content="<html><body><h3>Essai introuvable.</h3></body></html>", status_code=404)
     return HTMLResponse(content=generate_labo_entry_html(entry))
 
 
 @app.get("/api/labo/attachment/{entry_id}")
-def serve_labo_attachment(request: Request, entry_id: int):
-    if not _get_authenticated_username(request):
+def serve_labo_attachment(request: Request, entry_id: int, lab_id: int | None = None):
+    user = _get_authenticated_user(request)
+    if not user:
         return _unauthorized_html()
-    att = get_labo_attachment(entry_id)
+    uid = int(user["id"])
+    labs_to_check: list[int] = []
+    if lab_id is not None:
+        if not get_membership(uid, int(lab_id)):
+            return _unauthorized_html()
+        labs_to_check = [int(lab_id)]
+    else:
+        labs_to_check = [int(lb["id"]) for lb in get_user_labs(uid)]
+
+    att = None
+    for lid in labs_to_check:
+        att = get_labo_attachment(entry_id, lab_id=lid)
+        if att:
+            break
     if not att:
         return HTMLResponse(content="<html><body><h3>Pièce jointe introuvable.</h3></body></html>", status_code=404)
     fname, mime, raw_bytes = att
@@ -235,18 +300,20 @@ def serve_labo_attachment(request: Request, entry_id: int):
 
 
 @app.get("/api/v1/catalog")
-def api_v1_catalog(request: Request, q: str = ""):
-    """Point d'entrée JSON sécurisé (X-API-Key ou session active) pour le futur ChemStudio."""
-    if not _has_valid_api_key_or_session(request):
+def api_v1_catalog(request: Request, q: str = "", lab_id: int | None = None):
+    """Point d'entrée JSON sécurisé (X-API-Key d'un labo ou session) pour ChemStudio."""
+    lab = _resolve_api_lab(request, requested_lab_id=lab_id)
+    if not lab:
         return JSONResponse(content={"error": "Clé X-API-Key invalide ou session manquante"}, status_code=401)
     q_low = clean_val(q).lower()
-    rows = get_all_syntheses()
+    rows = get_all_syntheses(lab_id=int(lab["id"]))
     items = []
     for r in rows:
         item = {
             "id": r.get("id"),
             "produit": clean_val(r.get("Produit final")),
             "cas": clean_val(r.get("Numéro CAS")),
+            "smiles": clean_val(r.get("SMILES")),
             "formule": clean_val(r.get("Formule brute & masse")),
             "reaction_1": clean_val(r.get("Réaction 1")),
             "reaction_2": clean_val(r.get("Réaction 2")),
@@ -256,16 +323,27 @@ def api_v1_catalog(request: Request, q: str = ""):
         }
         if not q_low or q_low in item["produit"].lower() or q_low in item["cas"].lower():
             items.append(item)
-    return JSONResponse(content={"count": len(items), "items": items})
+    return JSONResponse(
+        content={
+            "lab_id": int(lab["id"]),
+            "lab_name": str(lab["name"]),
+            "count": len(items),
+            "items": items,
+        }
+    )
 
 
 @app.get("/api/v1/molecule/{cas}")
-def api_v1_molecule(request: Request, cas: str):
-    """Détail JSON d'une molécule par CAS (X-API-Key ou session active) pour le futur ChemStudio."""
-    if not _has_valid_api_key_or_session(request):
+def api_v1_molecule(request: Request, cas: str, lab_id: int | None = None):
+    """Détail JSON d'une molécule par CAS (X-API-Key d'un labo ou session) pour ChemStudio."""
+    lab = _resolve_api_lab(request, requested_lab_id=lab_id)
+    if not lab:
         return JSONResponse(content={"error": "Clé X-API-Key invalide ou session manquante"}, status_code=401)
     target = clean_val(cas).lower()
-    row = next((r for r in get_all_syntheses() if clean_val(r.get("Numéro CAS")).lower() == target), None)
+    row = next(
+        (r for r in get_all_syntheses(lab_id=int(lab["id"])) if clean_val(r.get("Numéro CAS")).lower() == target),
+        None,
+    )
     if not row:
         return JSONResponse(content={"error": "Molécule introuvable"}, status_code=404)
     return JSONResponse(content=dict(row))
@@ -312,6 +390,9 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         "dark": saved_dark,
         "username": restored_user["username"] if restored_user else "",
         "auth_user": restored_user,
+        "lab_id": None,
+        "lab_name": "",
+        "lab_role": "",
     }
     pending_prefill: dict[str, str] = {
         "cas": clean_val(new_cas),
@@ -324,6 +405,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
     page_root = ui.element("div").style("width:100%;min-height:100vh;")
     active_refresh_hooks: dict[str, Any] = {}
+    dirty_tabs: set[str] = set()
 
     def sync_http_cookie(username: str):
         ticket = _sign_token("ticket", username, 60)
@@ -334,7 +416,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
     def clear_http_cookie():
         ui.run_javascript('fetch("/api/session/clear", {method: "POST", credentials: "same-origin"});')
 
-    def toggle_theme():
+    def toggle_theme(_e=None):
         state["dark"] = not state["dark"]
         app.storage.user["dark"] = state["dark"]
         mode = "dark" if state["dark"] else "light"
@@ -346,15 +428,80 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                 hook = active_refresh_hooks.get(state["tab"])
                 if callable(hook):
                     hook()
+                dirty_tabs.discard(state["tab"])
+            else:
+                dirty_tabs.update(("dashboard", "labo"))
 
-        ui.timer(0.1, sync_after_wave, once=True)
+        ui.timer(0.34, sync_after_wave, once=True)
+
+    def do_logout(_e=None):
+        auth_u = state.get("auth_user")
+        if auth_u and state.get("lab_id") is not None:
+            log_activity(
+                str(auth_u["username"]),
+                "CONNEXION",
+                "Déconnexion",
+                f"Fin de session ({auth_u.get('role', 'chercheur')})",
+                role=str(auth_u.get("role", "chercheur")),
+                lab_id=int(state["lab_id"]),
+            )
+        state["auth_user"] = None
+        state["username"] = ""
+        state["lab_id"] = None
+        state["lab_name"] = ""
+        state["lab_role"] = ""
+        state["tab"] = "recherche"
+        app.storage.user["auth_username"] = ""
+        app.storage.user["active_lab_id"] = None
+        clear_http_cookie()
+        ui.notify("Vous avez été déconnecté.", type="info")
+        render_auth_portal()
+
+    def enter_authenticated_area():
+        auth_u = state.get("auth_user")
+        if not auth_u:
+            render_auth_portal()
+            return
+        uid = int(auth_u["id"])
+        user_labs = get_user_labs(uid)
+        if not user_labs:
+            state["lab_id"] = None
+            state["lab_name"] = ""
+            state["lab_role"] = ""
+            render_lab_onboarding()
+            return
+
+        saved_lab_raw = app.storage.user.get("active_lab_id")
+        saved_lab_id: int | None = None
+        try:
+            if saved_lab_raw is not None:
+                saved_lab_id = int(saved_lab_raw)
+        except Exception:
+            saved_lab_id = None
+
+        active_lab = next((lb for lb in user_labs if int(lb["id"]) == saved_lab_id), user_labs[0])
+        app.storage.user["active_lab_id"] = int(active_lab["id"])
+        state["lab_id"] = int(active_lab["id"])
+        state["lab_name"] = str(active_lab["name"])
+        state["lab_role"] = str(active_lab["lab_role"])
+        state["auth_user"] = {
+            "id": uid,
+            "username": str(auth_u["username"]),
+            "role": str(active_lab["role"]),
+            "lab_role": str(active_lab["lab_role"]),
+            "warnings": int(active_lab.get("warnings") or 0),
+            "warning_acknowledged": int(active_lab.get("warning_acknowledged", 1)),
+            "is_root": str(active_lab["lab_role"]) == "owner",
+        }
+        render_main_app(user_labs, active_lab)
 
     # ------------------------------------------------------------------
-    # PORTAIL DE CONNEXION OBLIGATOIRE (CONNEXION / CODE LABO / MDP OUBLIÉ)
+    # PORTAIL DE CONNEXION & INSCRIPTION LIBRE (IDENTIFIANT + MOT DE PASSE)
     # ------------------------------------------------------------------
     def render_auth_portal():
         page_root.clear()
         active_refresh_hooks.clear()
+        dirty_tabs.clear()
         clear_http_cookie()
         auth_mode: dict[str, str] = {"view": "login"}
 
@@ -374,18 +521,16 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                         with ui.element("div").classes("cb-logo-wrap").style("transform:scale(0.88);margin-bottom:-6px;"):
                             safe_html(LOGO_SVG)
                         safe_html(
-                            '<div class="section-kicker">LABORATORY INFORMATION &amp; R&amp;D SYSTEM</div>'
+                            '<div class="section-kicker">MULTI-LABORATORY R&amp;D PLATFORM</div>'
                             '<h1 style="margin:4px 0 2px 0;font-size:1.85rem;font-weight:800;display:flex;align-items:center;gap:8px;">'
-                            'ChemBase <span class="version-pill">v2.0</span></h1>'
-                            '<p class="muted-small" style="margin:4px 0 0 0;">Accès authentifié requis · Traçabilité complète du laboratoire</p>'
+                            'ChemBase <span class="version-pill">v3.0</span></h1>'
+                            '<p class="muted-small" style="margin:4px 0 0 0;">Espaces laboratoires isolés · Inventaire &amp; Cahier de paillasse</p>'
                         )
 
                     form_slot = ui.element("div")
 
                     def draw_auth_form():
                         form_slot.clear()
-                        reg_cfg = get_lab_registration_settings()
-
                         with form_slot:
                             if auth_mode["view"] in ("login", "register"):
                                 with ui.element("div").classes("auth-tabs"):
@@ -406,11 +551,11 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                                         ui.notify(msg, type="negative")
                                         return
                                     state["auth_user"] = user
-                                    state["username"] = user["username"]
+                                    state["username"] = str(user["username"])
                                     state["tab"] = "recherche"
-                                    app.storage.user["auth_username"] = user["username"]
-                                    ui.notify(f"Bienvenue {user['username']} ({user['role']}).", type="positive")
-                                    render_main_app()
+                                    app.storage.user["auth_username"] = str(user["username"])
+                                    ui.notify(f"Bienvenue {user['username']}.", type="positive")
+                                    enter_authenticated_area()
 
                                 in_p.on("keydown.enter", do_login)
                                 with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:11px;font-size:0.9rem;").on("click", do_login):
@@ -423,45 +568,41 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                                         safe_html("Mot de passe oublié ?")
 
                             elif auth_mode["view"] == "register":
-                                if not reg_cfg["open"]:
-                                    safe_html(
-                                        '<div class="detail-box" style="margin-bottom:0;">'
-                                        '<strong style="color:var(--warn);">Inscriptions temporairement fermées</strong>'
-                                        '<p class="muted-small" style="margin-top:6px;">Contactez le Super-Admin du laboratoire pour ouvrir votre accès.</p></div>'
+                                safe_html(
+                                    '<p class="muted-small" style="margin:0 0 12px 0;">'
+                                    'Créez votre compte personnel, puis <strong>créez votre propre laboratoire</strong> '
+                                    'ou <strong>rejoignez une équipe existante</strong> avec son code d\'invitation.'
+                                    '</p>'
+                                )
+                                reg_u = ui.input(label="Choisir un identifiant *", placeholder="Ex : j.dupont").props("outlined dense autofocus").style("width:100%;margin-bottom:10px;")
+                                reg_p = ui.input(label="Mot de passe (min. 6 caractères) *", password=True, password_toggle_button=True).props("outlined dense").style("width:100%;margin-bottom:10px;")
+                                reg_p2 = ui.input(label="Confirmer le mot de passe *", password=True, password_toggle_button=True).props("outlined dense").style("width:100%;margin-bottom:16px;")
+
+                                def do_register(_e=None):
+                                    if str(reg_p.value or "") != str(reg_p2.value or ""):
+                                        ui.notify("Les deux mots de passe ne correspondent pas.", type="warning")
+                                        return
+                                    ok, msg, new_user = register_user_account(
+                                        str(reg_u.value or ""),
+                                        str(reg_p.value or ""),
                                     )
-                                else:
-                                    safe_html('<p class="muted-small" style="margin:0 0 12px 0;">Inscription instantanée (rôle <strong>chercheur</strong>) réservée aux membres disposant du Code Laboratoire.</p>')
-                                    reg_u = ui.input(label="Choisir un identifiant *", placeholder="Ex : j.dupont").props("outlined dense autofocus").style("width:100%;margin-bottom:10px;")
-                                    reg_p = ui.input(label="Mot de passe (min. 6 caractères) *", password=True, password_toggle_button=True).props("outlined dense").style("width:100%;margin-bottom:10px;")
-                                    reg_p2 = ui.input(label="Confirmer le mot de passe *", password=True, password_toggle_button=True).props("outlined dense").style("width:100%;margin-bottom:10px;")
-                                    reg_code = ui.input(label="Code Laboratoire *", placeholder="Demandé auprès du responsable labo").props("outlined dense").style("width:100%;margin-bottom:16px;")
+                                    ui.notify(msg, type="positive" if ok else "negative")
+                                    if ok and new_user:
+                                        state["auth_user"] = new_user
+                                        state["username"] = str(new_user["username"])
+                                        state["tab"] = "recherche"
+                                        app.storage.user["auth_username"] = str(new_user["username"])
+                                        enter_authenticated_area()
 
-                                    def do_register(_e=None):
-                                        if str(reg_p.value or "") != str(reg_p2.value or ""):
-                                            ui.notify("Les deux mots de passe ne correspondent pas.", type="warning")
-                                            return
-                                        ok, msg, new_user = register_researcher(
-                                            str(reg_u.value or ""),
-                                            str(reg_p.value or ""),
-                                            str(reg_code.value or ""),
-                                        )
-                                        ui.notify(msg, type="positive" if ok else "negative")
-                                        if ok and new_user:
-                                            state["auth_user"] = new_user
-                                            state["username"] = new_user["username"]
-                                            state["tab"] = "recherche"
-                                            app.storage.user["auth_username"] = new_user["username"]
-                                            render_main_app()
-
-                                    reg_code.on("keydown.enter", do_register)
-                                    with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:11px;font-size:0.9rem;").on("click", do_register):
-                                        safe_html("Créer mon compte Chercheur")
+                                reg_p2.on("keydown.enter", do_register)
+                                with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:11px;font-size:0.9rem;").on("click", do_register):
+                                    safe_html("Créer mon compte")
 
                             else:
                                 safe_html(
                                     '<div style="margin-top:16px;">'
                                     '<div class="section-kicker">RÉCUPÉRATION D\'ACCÈS</div>'
-                                    '<p class="muted-small" style="margin:6px 0 14px 0;">Indiquez votre identifiant : une demande de réinitialisation sera transmise au Super-Admin.</p></div>'
+                                    '<p class="muted-small" style="margin:6px 0 14px 0;">Indiquez votre identifiant : une demande de réinitialisation sera transmise au responsable de votre laboratoire.</p></div>'
                                 )
                                 in_f = ui.input(label="Votre identifiant").props("outlined dense autofocus").style("width:100%;margin-bottom:14px;")
 
@@ -474,7 +615,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
                                 in_f.on("keydown.enter", send_forgot)
                                 with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:10px;").on("click", send_forgot):
-                                    safe_html("Envoyer la demande au Super-Admin")
+                                    safe_html("Envoyer la demande")
 
                                 with ui.element("div").style("text-align:center;margin-top:12px;"):
                                     with ui.element("button").style("background:transparent;border:none;color:var(--sub-txt);font-size:0.80rem;cursor:pointer;").on(
@@ -488,22 +629,119 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         ui.timer(0.05, lambda: ui.run_javascript(f'window.cbApplyTheme("{mode_now}");'), once=True)
 
     # ------------------------------------------------------------------
-    # APPLICATION PRINCIPALE (UNIQUEMENT POUR UTILISATEURS AUTHENTIFIÉS)
+    # ACCUEIL MULTI-LABOS (CRÉER OU REJOINDRE UN PREMIER LABORATOIRE)
     # ------------------------------------------------------------------
-    def render_main_app():
+    def _build_create_join_cards(uid: int, on_lab_ready):
+        with ui.element("div").classes("onboarding-grid"):
+            with ui.element("div").classes("hud-card"):
+                safe_html(
+                    '<div class="section-kicker">NOUVEL ESPACE</div>'
+                    '<h2 style="margin:4px 0 6px 0;">Créer un laboratoire</h2>'
+                    '<p class="muted-small" style="margin:0 0 14px 0;">'
+                    'Créez un espace privé et étanche pour votre équipe. Vous devenez automatiquement <strong>Fondateur</strong> avec un code d\'invitation unique.'
+                    '</p>'
+                )
+                in_lab_name = ui.input(label="Nom du laboratoire *", placeholder="Ex : Labo Synthèse Organique").props("outlined dense").style("width:100%;margin-bottom:10px;")
+                chk_seed = ui.checkbox("Pré-remplir avec 4 synthèses d'exemple", value=True).style("margin-bottom:14px;")
+
+                def do_create_lab(_e=None):
+                    ok, msg, new_lab = create_lab(str(in_lab_name.value or ""), uid, seed_starter_catalog=bool(chk_seed.value))
+                    ui.notify(msg, type="positive" if ok else "negative")
+                    if ok and new_lab:
+                        on_lab_ready(int(new_lab["id"]))
+
+                in_lab_name.on("keydown.enter", do_create_lab)
+                with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:10px;").on("click", do_create_lab):
+                    safe_html("Créer mon espace laboratoire")
+
+            with ui.element("div").classes("hud-card"):
+                safe_html(
+                    '<div class="section-kicker">REJOINDRE UNE ÉQUIPE</div>'
+                    '<h2 style="margin:4px 0 6px 0;">Rejoindre un laboratoire</h2>'
+                    '<p class="muted-small" style="margin:0 0 14px 0;">'
+                    'Saisissez le code d\'invitation communiqué par le responsable du laboratoire pour accéder immédiatement à son catalogue et ses stocks.'
+                    '</p>'
+                )
+                in_code = ui.input(label="Code d'invitation *", placeholder="Ex : LAB-4821-KX").props("outlined dense").style("width:100%;margin-bottom:16px;")
+
+                def do_join_lab(_e=None):
+                    ok, msg, joined = join_lab_by_code(uid, str(in_code.value or ""))
+                    ui.notify(msg, type="positive" if ok else "negative")
+                    if ok and joined:
+                        on_lab_ready(int(joined["id"]))
+
+                in_code.on("keydown.enter", do_join_lab)
+                with ui.element("button").classes("glass-btn").style("width:100%;padding:10px;").on("click", do_join_lab):
+                    safe_html("Rejoindre ce laboratoire")
+
+    def render_lab_onboarding():
         page_root.clear()
         active_refresh_hooks.clear()
+        dirty_tabs.clear()
+        auth_u = state.get("auth_user")
+        if not auth_u:
+            render_auth_portal()
+            return
+        uid = int(auth_u["id"])
+        uname = str(auth_u["username"])
+        sync_http_cookie(uname)
+
+        def on_ready(new_lab_id: int):
+            app.storage.user["active_lab_id"] = int(new_lab_id)
+            enter_authenticated_area()
+
+        with page_root:
+            with ui.element("div").classes("auth-shell"):
+                with ui.element("div").style("position:fixed;top:18px;right:24px;z-index:10;display:flex;align-items:center;gap:8px;"):
+                    safe_html(f'<span class="status-pill"><span class="status-dot status-ok"></span><span>{html.escape(uname)}</span></span>')
+                    with ui.element("button").classes("glass-btn").style("padding:7px 11px;font-size:0.76rem;").on("click", do_logout):
+                        safe_html("Sortir")
+                    with (
+                        ui.element("button")
+                        .classes("glass-btn icon-btn")
+                        .props('id="theme-toggle" title="Changer de thème" aria-label="Changer de thème"')
+                        .on("click", toggle_theme)
+                    ):
+                        safe_html(THEME_TOGGLE_SVGS)
+
+                with ui.element("div").classes("onboarding-shell"):
+                    with ui.element("div").style("text-align:center;"):
+                        with ui.element("div").classes("cb-logo-wrap").style("transform:scale(0.84);margin-bottom:-8px;"):
+                            safe_html(LOGO_SVG)
+                        safe_html(
+                            f'<div class="section-kicker">BIENVENUE, {html.escape(uname.upper())}</div>'
+                            '<h1 style="margin:4px 0 6px 0;font-size:1.9rem;font-weight:800;">Choisissez votre espace laboratoire</h1>'
+                            '<p class="muted-text">Vous n\'êtes encore rattaché à aucun laboratoire. Créez le vôtre en 10 secondes ou rejoignez une équipe.</p>'
+                        )
+
+                    _build_create_join_cards(uid, on_ready)
+
+        mode_now = "dark" if state["dark"] else "light"
+        ui.timer(0.05, lambda: ui.run_javascript(f'window.cbApplyTheme("{mode_now}");'), once=True)
+
+    # ------------------------------------------------------------------
+    # APPLICATION PRINCIPALE (SCOPÉE AU LABORATOIRE ACTIF)
+    # ------------------------------------------------------------------
+    def render_main_app(user_labs: list[dict[str, Any]], active_lab: dict[str, Any]):
+        page_root.clear()
+        active_refresh_hooks.clear()
+        dirty_tabs.clear()
 
         auth_user = state.get("auth_user")
         if not auth_user:
             render_auth_portal()
             return
 
-        role = str(auth_user.get("role", "chercheur"))
-        is_admin = role in ("admin", "superadmin")
-        is_super = role == "superadmin"
-        is_root = bool(auth_user.get("is_root", False))
+        uid = int(auth_user["id"])
         uname = str(auth_user["username"])
+        cur_lab_id = int(active_lab["id"])
+        cur_lab_name = str(active_lab["name"])
+        lab_role = str(active_lab["lab_role"])
+        role = str(auth_user.get("role", "chercheur"))
+        is_admin = lab_role in ("owner", "admin")
+        is_super = lab_role == "owner"
+        is_root = lab_role == "owner"
+        is_readonly = lab_role == "viewer"
 
         sync_http_cookie(uname)
 
@@ -512,9 +750,41 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         labo_bridge: dict[str, Any] = {"select": None}
 
         with page_root:
+            # Modale Mon Compte
             account_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
             with account_dialog:
                 account_body = ui.element("div").classes("cb-inspector-card").style("width:min(460px, 92vw) !important;")
+
+            # Modale Créer / Rejoindre un autre laboratoire
+            lab_mgr_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+            with lab_mgr_dialog:
+                lab_mgr_body = ui.element("div").classes("cb-modal-card").style("width:min(820px, 94vw) !important;")
+
+            def open_lab_manager_modal(_e=None):
+                lab_mgr_body.clear()
+                with lab_mgr_body:
+                    with ui.element("div").classes("modal-head"):
+                        with ui.element("div"):
+                            safe_html('<div class="section-kicker">MULTI-LABORATOIRES</div>')
+                            safe_html('<h2 style="margin:4px 0 0 0;font-size:1.3rem;">Créer ou rejoindre un autre laboratoire</h2>')
+                        with ui.element("button").classes("glass-btn").on("click", lambda _ev: lab_mgr_dialog.close()):
+                            safe_html("Fermer ✕")
+
+                    def _on_new_lab(new_id: int):
+                        lab_mgr_dialog.close()
+                        app.storage.user["active_lab_id"] = int(new_id)
+                        state["tab"] = "recherche"
+                        enter_authenticated_area()
+
+                    _build_create_join_cards(uid, _on_new_lab)
+                lab_mgr_dialog.open()
+
+            def switch_lab(target_lab_id: int):
+                if int(target_lab_id) == cur_lab_id:
+                    return
+                app.storage.user["active_lab_id"] = int(target_lab_id)
+                state["tab"] = "recherche"
+                enter_authenticated_area()
 
             def open_account_modal(_e=None):
                 account_body.clear()
@@ -522,9 +792,13 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                     with ui.element("div").classes("modal-head"):
                         with ui.element("div"):
                             safe_html('<div class="section-kicker">ESPACE PERSONNEL · SÉCURITÉ</div>')
+                            role_lbl = LAB_ROLE_LABELS.get(lab_role, role)
                             root_b = ' <span class="root-badge">FONDATEUR</span>' if is_root else ""
                             safe_html(f'<h2 style="margin:4px 0 4px 0;font-size:1.25rem;">{html.escape(uname)}{root_b}</h2>')
-                            safe_html(f'<span class="mono-tag">{html.escape(role.upper())}</span>')
+                            safe_html(
+                                f'<span class="mono-tag">{html.escape(role_lbl.upper())}</span> '
+                                f'<span class="muted-small">· {html.escape(cur_lab_name)}</span>'
+                            )
                         with ui.element("button").classes("glass-btn").on("click", lambda _ev: account_dialog.close()):
                             safe_html("Fermer ✕")
 
@@ -537,7 +811,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                         if str(p_new.value or "") != str(p_new2.value or ""):
                             ui.notify("Les deux nouveaux mots de passe ne correspondent pas.", type="warning")
                             return
-                        ok, msg = change_own_password(int(auth_user["id"]), str(p_old.value or ""), str(p_new.value or ""))
+                        ok, msg = change_own_password(uid, str(p_old.value or ""), str(p_new.value or ""), lab_id=cur_lab_id)
                         ui.notify(msg, type="positive" if ok else "negative")
                         if ok:
                             account_dialog.close()
@@ -550,18 +824,10 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
                 account_dialog.open()
 
-            def do_logout(_e=None):
-                log_activity(uname, "CONNEXION", "Déconnexion", f"Fin de session ({role})", role=role)
-                state["auth_user"] = None
-                state["username"] = ""
-                state["tab"] = "recherche"
-                app.storage.user["auth_username"] = ""
-                clear_http_cookie()
-                ui.notify("Vous avez été déconnecté.", type="info")
-                render_auth_portal()
-
             def switch_tab(tab_key: str):
                 if tab_key == "admin" and not is_admin:
+                    return
+                if tab_key == "proposition" and is_readonly:
                     return
                 if state["tab"] == tab_key:
                     return
@@ -580,9 +846,11 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                     logo_wrap.classes(add="cb-logo-clickable")
                     logo_wrap.props('title="Retour au Catalogue principal"')
 
-                hook = active_refresh_hooks.get(tab_key)
-                if callable(hook):
-                    hook()
+                if tab_key in dirty_tabs:
+                    dirty_tabs.discard(tab_key)
+                    hook = active_refresh_hooks.get(tab_key)
+                    if callable(hook):
+                        hook()
 
                 ui.run_javascript("window.cbMovePill(false);")
 
@@ -615,10 +883,25 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                             safe_html(LOGO_SVG)
 
                         with ui.element("div").classes("brand-text"):
-                            safe_html('<div class="section-kicker">LABORATORY INFORMATION &amp; R&amp;D SYSTEM</div>')
-                            safe_html('<h1>ChemBase <span class="version-pill">v2.0</span></h1>')
+                            safe_html('<div class="section-kicker">MULTI-LABORATORY R&amp;D SYSTEM</div>')
+                            safe_html('<h1>ChemBase <span class="version-pill">v3.0</span></h1>')
 
                     with ui.element("div").classes("header-actions"):
+                        # Sélecteur d'espace laboratoire
+                        with ui.element("button").classes("lab-pill").props('title="Changer d\'espace laboratoire"'):
+                            safe_html(f'<span class="status-dot status-ok"></span><span>{html.escape(cur_lab_name)}</span><span class="muted-small">▾</span>')
+                            with ui.menu():
+                                for lb in user_labs:
+                                    lb_id = int(lb["id"])
+                                    mark = "✓ " if lb_id == cur_lab_id else ""
+                                    r_txt = LAB_ROLE_LABELS.get(str(lb["lab_role"]), str(lb["lab_role"]))
+                                    ui.menu_item(
+                                        f"{mark}{lb['name']} ({r_txt})",
+                                        on_click=lambda _e, target=lb_id: switch_lab(target),
+                                    )
+                                ui.separator()
+                                ui.menu_item("+ Créer ou rejoindre un laboratoire", on_click=open_lab_manager_modal)
+
                         with (
                             ui.element("button")
                             .classes("glass-btn")
@@ -634,7 +917,8 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                             .props('title="Mon compte & Mot de passe"')
                             .on("click", open_account_modal)
                         ):
-                            r_badge = '<span class="root-badge">ROOT</span>' if is_root else f'<span class="mono-tag">{html.escape(role.upper())}</span>'
+                            role_disp = LAB_ROLE_LABELS.get(lab_role, role).upper()
+                            r_badge = '<span class="root-badge">FONDATEUR</span>' if is_root else f'<span class="mono-tag">{html.escape(role_disp)}</span>'
                             safe_html(f'<span class="status-dot status-ok"></span><span>{html.escape(uname)}</span>{r_badge}')
 
                         with (
@@ -658,17 +942,21 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                 ui.element("div").classes("hud-divider")
 
                 def refresh_chrome():
-                    st = read_db_status()
+                    for k in tab_panels:
+                        if k != state["tab"]:
+                            dirty_tabs.add(k)
+
+                    st = read_db_status(lab_id=cur_lab_id)
                     dot_cls = "status-ok" if st["connected"] else "status-err"
                     st_txt = (
-                        f"SQLite · {st['molecules']} fiches"
+                        f"{st['engine']} · {st['molecules']} fiches"
                         if st["connected"]
                         else "DB introuvable"
                     )
                     status_slot.clear()
                     with status_slot:
                         safe_html(
-                            f'<div class="status-pill"><span class="status-dot {dot_cls}"></span><span>{st_txt}</span></div>'
+                            f'<div class="status-pill"><span class="status-dot {dot_cls}"></span><span>{html.escape(st_txt)}</span></div>'
                         )
 
                     admin_notifs = st["pending"] + st["alerts"] + (st["resets"] if is_super else 0)
@@ -677,8 +965,9 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                         ("stocks", "Inventaire & Commandes", st["low_stock"]),
                         ("labo", "Cahier de Laboratoire", 0),
                         ("dashboard", "Analytique", 0),
-                        ("proposition", "Nouvelle Fiche", 0),
                     ]
+                    if not is_readonly:
+                        nav_defs.append(("proposition", "Nouvelle Fiche", 0))
                     if is_admin:
                         nav_defs.append(("admin", "Administration", admin_notifs))
 
@@ -717,15 +1006,16 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                     ("stocks", "Onglet · Inventaire & Commandes"),
                     ("labo", "Onglet · Cahier de Laboratoire"),
                     ("dashboard", "Onglet · Analytique"),
-                    ("proposition", "Onglet · Nouvelle Fiche"),
                 ]
+                if not is_readonly:
+                    nav_targets.append(("proposition", "Onglet · Nouvelle Fiche"))
                 if is_admin:
                     nav_targets.append(("admin", "Onglet · Administration"))
 
                 def render_spotlight_items():
                     q = clean_val(spot_input.value).lower()
-                    mols = get_all_syntheses()
-                    invs = get_all_inventory()
+                    mols = get_all_syntheses(lab_id=cur_lab_id)
+                    invs = get_all_inventory(lab_id=cur_lab_id)
 
                     spot_results.clear()
                     with spot_results:
@@ -802,9 +1092,10 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                         active_refresh_hooks["dashboard"] = render_analytics_tab()
                     tab_panels["dashboard"] = p_ana
 
-                    with ui.element("section").classes("tab-panel") as p_prop:
-                        render_proposal_tab()
-                    tab_panels["proposition"] = p_prop
+                    if not is_readonly:
+                        with ui.element("section").classes("tab-panel") as p_prop:
+                            render_proposal_tab()
+                        tab_panels["proposition"] = p_prop
 
                     if is_admin:
                         with ui.element("section").classes("tab-panel") as p_adm:
@@ -812,8 +1103,9 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                         tab_panels["admin"] = p_adm
 
                 refresh_chrome()
+                dirty_tabs.clear()
 
-                if any(pending_prefill.values()):
+                if any(pending_prefill.values()) and not is_readonly:
                     c_p, n_p, s_p = pending_prefill["cas"], pending_prefill["name"], pending_prefill["smiles"]
                     pending_prefill.update(cas="", name="", smiles="")
                     switch_tab("proposition")
@@ -821,10 +1113,10 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                     ui.notify("Molécule reçue depuis un module externe et pré-remplie.", type="info")
 
                 safe_html(
-                    """
+                    f"""
                     <footer class="app-footer">
-                      <span>CHEMBASE R&amp;D PLATFORM · 100 % PYTHON (NICEGUI)</span>
-                      <span>ACCÈS AUTHENTIFIÉ · TRAÇABILITÉ &amp; API SÉCURISÉE (CHEMSTUDIO)</span>
+                      <span>CHEMBASE R&amp;D PLATFORM · ESPACE : {html.escape(cur_lab_name.upper())}</span>
+                      <span>MULTI-LABORATOIRES · TRAÇABILITÉ &amp; API SÉCURISÉE (CHEMSTUDIO)</span>
                     </footer>
                     """
                 )
@@ -833,7 +1125,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         ui.timer(0.05, lambda: ui.run_javascript(f'window.cbApplyTheme("{mode_now}");'), once=True)
 
     if state["auth_user"]:
-        render_main_app()
+        enter_authenticated_area()
     else:
         render_auth_portal()
 
@@ -843,7 +1135,7 @@ if __name__ in {"__main__", "__mp_main__"}:
     ui.run(
         host="0.0.0.0",
         port=port,
-        title="ChemBase — R&D, Cahier de Laboratoire & Stocks",
+        title="ChemBase — Multi-Laboratoires R&D, Cahier & Stocks",
         favicon=find_favicon(),
         dark=True,
         storage_secret=STORAGE_SECRET,

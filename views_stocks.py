@@ -1,5 +1,6 @@
 import html
 import urllib.parse
+from typing import Any
 
 from nicegui import ui
 
@@ -48,7 +49,7 @@ def _convert_g_ml(qty: float, unite: str, densite: float) -> str:
     return "—"
 
 
-def build_stocks_view(app_state: dict, on_data_changed=None):
+def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
     edit_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
     with edit_dialog:
         edit_body = ui.element("div").classes("cb-inspector-card")
@@ -61,10 +62,17 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
     with confirm_dialog:
         confirm_body = ui.element("div").classes("cb-confirm-card")
 
-    focus_hook = {"set_search": None}
+    focus_hook: dict[str, Any] = {"set_search": None}
 
     def current_op() -> str:
-        return app_state.get("username", "chercheur")
+        return str(app_state.get("username", "chercheur"))
+
+    def cur_lab_id() -> int | None:
+        lid = app_state.get("lab_id")
+        return int(lid) if lid is not None else None
+
+    def is_readonly() -> bool:
+        return str(app_state.get("lab_role") or "") == "viewer"
 
     def open_confirm_delete(label_name: str, on_confirm):
         confirm_body.clear()
@@ -83,10 +91,10 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                 )
         confirm_dialog.open()
 
-    def build_label_url_for_item(item: dict) -> str:
+    def build_label_url_for_item(item: dict[str, Any]) -> str:
         nom = clean_val(item.get("nom_substance"))
         syn_match = next(
-            (r for r in get_all_syntheses() if clean_val(r.get("Produit final")).lower() == nom.lower()),
+            (r for r in get_all_syntheses(lab_id=cur_lab_id()) if clean_val(r.get("Produit final")).lower() == nom.lower()),
             {},
         )
         return (
@@ -98,12 +106,12 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
             f"&op={urllib.parse.quote(current_op())}"
         )
 
-    def open_movements_modal(item: dict):
+    def open_movements_modal(item: dict[str, Any]):
         nom = clean_val(item.get("nom_substance"))
         unit = clean_val(item.get("unite")) or "g"
         qty = float(item.get("quantite") or 0.0)
         dens = float(item.get("densite") or 1.0)
-        moves = get_stock_movements(nom, limit=40)
+        moves = get_stock_movements(nom, limit=40, lab_id=cur_lab_id())
         label_url = build_label_url_for_item(item)
 
         history_body.clear()
@@ -147,45 +155,58 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
         history_dialog.open()
 
     def render_stocks_tab():
-        filters = {"q": "", "cat": "Toutes", "low_only": False}
+        filters: dict[str, Any] = {"q": "", "cat": "Toutes", "low_only": False}
+        readonly = is_readonly()
 
-        all_init = get_all_inventory()
-        sub_names = [it["nom_substance"] for it in all_init]
+        all_init = get_all_inventory(lab_id=cur_lab_id())
+        sub_names = [str(it["nom_substance"]) for it in all_init]
 
-        with ui.element("div").classes("hud-card").style("margin-bottom:16px;padding:16px 20px;"):
-            safe_html(
-                '<div class="section-kicker">MOUVEMENT RAPIDE DE PAILLASSE</div>'
-                '<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:12px;">'
-                '<h2 style="margin:2px 0 0 0;">Prélever ou Réapprovisionner en un geste</h2>'
-                '<span class="muted-small">Conversion automatique g ↔ mL et journalisation par substance</span></div>'
-            )
-            with ui.element("div").style("display:grid;grid-template-columns:2fr 0.9fr 0.7fr auto auto;gap:10px;align-items:center;"):
-                qm_sub = ui.select(
-                    sub_names,
-                    value=sub_names[0] if sub_names else None,
-                    label="Substance",
-                    with_input=True,
-                ).props("outlined dense")
-                qm_amt = ui.number(label="Quantité", value=10.0, min=0.01, step=5.0).props("outlined dense")
-                qm_unit = ui.select(["g", "mL"], value="g", label="Unité").props("outlined dense")
-                btn_take = _btn("− Retirer", classes="glass-btn glass-btn-danger", style="height:40px;padding:0 16px;")
-                btn_put = _btn("+ Ajouter", classes="glass-btn glass-btn-accent", style="height:40px;padding:0 16px;")
+        qm_sub: Any = None
+        qm_amt: Any = None
+        qm_unit: Any = None
+        qm_info_slot: Any = None
 
-            qm_info_slot = ui.element("div").style("margin-top:8px;")
+        if not readonly:
+            with ui.element("div").classes("hud-card").style("margin-bottom:16px;padding:16px 20px;"):
+                safe_html(
+                    '<div class="section-kicker">MOUVEMENT RAPIDE DE PAILLASSE</div>'
+                    '<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:12px;">'
+                    '<h2 style="margin:2px 0 0 0;">Prélever ou Réapprovisionner en un geste</h2>'
+                    '<span class="muted-small">Conversion automatique g ↔ mL et journalisation par substance</span></div>'
+                )
+                with ui.element("div").style("display:grid;grid-template-columns:2fr 0.9fr 0.7fr auto auto;gap:10px;align-items:center;"):
+                    qm_sub = ui.select(
+                        sub_names,
+                        value=sub_names[0] if sub_names else None,
+                        label="Substance",
+                        with_input=True,
+                    ).props("outlined dense")
+                    qm_amt = ui.number(label="Quantité", value=10.0, min=0.01, step=5.0).props("outlined dense")
+                    qm_unit = ui.select(["g", "mL"], value="g", label="Unité").props("outlined dense")
+                    btn_take = _btn("− Retirer", classes="glass-btn glass-btn-danger", style="height:40px;padding:0 16px;")
+                    btn_put = _btn("+ Ajouter", classes="glass-btn glass-btn-accent", style="height:40px;padding:0 16px;")
 
-        with ui.element("div").style("display:grid;grid-template-columns:2fr 1.2fr auto auto auto;gap:10px;align-items:center;margin-bottom:12px;"):
+                qm_info_slot = ui.element("div").style("margin-top:8px;")
+        else:
+            btn_take = None
+            btn_put = None
+
+        grid_cols = "2fr 1.2fr auto auto" if readonly else "2fr 1.2fr auto auto auto"
+        with ui.element("div").style(f"display:grid;grid-template-columns:{grid_cols};gap:10px;align-items:center;margin-bottom:12px;"):
             q_in = ui.input(placeholder="Filtrer le tableau par substance ou emplacement...").props("outlined dense clearable")
             cat_sel = ui.select(["Toutes"] + CATEGORIES, value="Toutes", label="Catégorie").props("outlined dense")
             low_chk = ui.checkbox("Alertes uniquement")
-            btn_add = _btn("+ Nouvelle référence", classes="glass-btn glass-btn-accent", style="height:40px;")
+            btn_add = None if readonly else _btn("+ Nouvelle référence", classes="glass-btn glass-btn-accent", style="height:40px;")
             btn_order = _btn("Bon de commande (.xls)", style="height:40px;")
 
         summary_slot = ui.element("div").classes("catalog-meta-row")
         table_slot = ui.element("div")
 
         def update_quick_preview(_e=None):
-            items_map = {it["nom_substance"]: it for it in get_all_inventory()}
-            sel = qm_sub.value
+            if qm_sub is None or qm_info_slot is None:
+                return
+            items_map = {str(it["nom_substance"]): it for it in get_all_inventory(lab_id=cur_lab_id())}
+            sel = clean_val(qm_sub.value)
             it = items_map.get(sel)
             qm_info_slot.clear()
             if not it:
@@ -205,50 +226,60 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                 )
 
         def run_quick_move(is_add: bool):
-            sel = qm_sub.value
+            if qm_sub is None or qm_amt is None or qm_unit is None:
+                return
+            sel = clean_val(qm_sub.value)
             amt = float(qm_amt.value or 0.0)
             if not sel or amt <= 0:
                 ui.notify("Choisissez une substance et une quantité positive.", type="warning")
                 return
-            ok, msg = quick_stock_movement(sel, amt, qm_unit.value or "g", is_addition=is_add, operator=current_op())
+            ok, msg = quick_stock_movement(
+                sel,
+                amt,
+                clean_val(qm_unit.value) or "g",
+                is_addition=is_add,
+                operator=current_op(),
+                lab_id=cur_lab_id(),
+            )
             ui.notify(msg, type="positive" if ok else "negative")
             notify_refresh()
 
-        btn_take.on("click", lambda _e: run_quick_move(False))
-        btn_put.on("click", lambda _e: run_quick_move(True))
-        qm_sub.on_value_change(update_quick_preview)
+        if btn_take is not None and btn_put is not None and qm_sub is not None:
+            btn_take.on("click", lambda _e: run_quick_move(False))
+            btn_put.on("click", lambda _e: run_quick_move(True))
+            qm_sub.on_value_change(update_quick_preview)
 
         def notify_refresh():
             refresh_table()
             if callable(on_data_changed):
                 on_data_changed()
 
-        def open_edit_modal(item=None):
+        def open_edit_modal(item: dict[str, Any] | None = None):
             is_edit = item is not None
             edit_body.clear()
             with edit_body:
                 with ui.element("div").classes("modal-head"):
                     with ui.element("div"):
                         safe_html('<div class="section-kicker">GESTION DE STOCK &amp; DENSITÉ</div>')
-                        title_txt = f"Modifier : {html.escape(item['nom_substance'])}" if is_edit else "Ajouter une référence à l'inventaire"
+                        title_txt = f"Modifier : {html.escape(str(item['nom_substance']))}" if item is not None else "Ajouter une référence à l'inventaire"
                         safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.3rem;">{title_txt}</h2>')
                     _btn("Fermer ✕", on_click=lambda _e: edit_dialog.close())
 
                 with ui.element("div").classes("form-grid-2"):
-                    in_nom = ui.input(label="Nom de la substance *", value=item["nom_substance"] if is_edit else "").props("outlined dense")
-                    in_cat = ui.select(CATEGORIES, value=item["categorie"] if is_edit and item["categorie"] in CATEGORIES else CATEGORIES[1], label="Catégorie").props("outlined dense")
-                    in_qty = ui.number(label="Quantité en stock", value=float(item["quantite"]) if is_edit else 100.0, min=0, step=5).props("outlined dense")
-                    in_unit = ui.select(UNITS, value=item["unite"] if is_edit and item["unite"] in UNITS else "g", label="Unité").props("outlined dense")
-                    in_seuil = ui.number(label="Seuil d'alerte critique", value=float(item["seuil_alerte"]) if is_edit else 25.0, min=0, step=5).props("outlined dense")
-                    in_dens = ui.number(label="Densité (g/mL)", value=float(item["densite"] or 1.0) if is_edit else 1.0, min=0.1, max=15.0, step=0.01, format="%.2f").props("outlined dense")
+                    in_nom = ui.input(label="Nom de la substance *", value=str(item["nom_substance"]) if item is not None else "").props("outlined dense")
+                    in_cat = ui.select(CATEGORIES, value=str(item["categorie"]) if (item is not None and item["categorie"] in CATEGORIES) else CATEGORIES[1], label="Catégorie").props("outlined dense")
+                    in_qty = ui.number(label="Quantité en stock", value=float(item["quantite"]) if item is not None else 100.0, min=0, step=5).props("outlined dense")
+                    in_unit = ui.select(UNITS, value=str(item["unite"]) if (item is not None and item["unite"] in UNITS) else "g", label="Unité").props("outlined dense")
+                    in_seuil = ui.number(label="Seuil d'alerte critique", value=float(item["seuil_alerte"]) if item is not None else 25.0, min=0, step=5).props("outlined dense")
+                    in_dens = ui.number(label="Densité (g/mL)", value=float(item["densite"] or 1.0) if item is not None else 1.0, min=0.1, max=15.0, step=0.01, format="%.2f").props("outlined dense")
 
-                in_loc = ui.input(label="Emplacement / Armoire", value=item["emplacement"] if is_edit else "Magasin réactifs").props("outlined dense").style("margin-top:12px;width:100%;")
+                in_loc = ui.input(label="Emplacement / Armoire", value=str(item["emplacement"]) if item is not None else "Magasin réactifs").props("outlined dense").style("margin-top:12px;width:100%;")
 
                 conv_preview = ui.element("div").style("margin-top:12px;")
 
                 def update_conv():
                     q_v = float(in_qty.value or 0.0)
-                    u_v = in_unit.value or "g"
+                    u_v = str(in_unit.value or "g")
                     d_v = float(in_dens.value or 1.0)
                     equiv = _convert_g_ml(q_v, u_v, d_v)
                     conv_preview.clear()
@@ -278,14 +309,15 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                         return
                     upsert_inventory_item(
                         nom=nom_v,
-                        categorie=in_cat.value or CATEGORIES[1],
+                        categorie=str(in_cat.value or CATEGORIES[1]),
                         quantite=float(in_qty.value or 0.0),
-                        unite=in_unit.value or "g",
+                        unite=str(in_unit.value or "g"),
                         seuil=float(in_seuil.value or 0.0),
-                        emplacement=in_loc.value or "Armoire",
+                        emplacement=str(in_loc.value or "Armoire"),
                         densite=float(in_dens.value or 1.0),
-                        item_id=item["id"] if item is not None else None,
+                        item_id=int(item["id"]) if item is not None else None,
                         operator=current_op(),
+                        lab_id=cur_lab_id(),
                     )
                     edit_dialog.close()
                     ui.notify(f"Inventaire mis à jour pour « {nom_v} ».", type="positive")
@@ -294,11 +326,11 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                 def ask_delete(_e=None):
                     if item is None:
                         return
-                    target_id = item["id"]
-                    target_nom = item["nom_substance"]
+                    target_id = int(item["id"])
+                    target_nom = str(item["nom_substance"])
 
                     def really_delete():
-                        delete_inventory_item(target_id, operator=current_op())
+                        delete_inventory_item(target_id, operator=current_op(), lab_id=cur_lab_id())
                         edit_dialog.close()
                         ui.notify(f"Référence « {target_nom} » supprimée.", type="warning")
                         notify_refresh()
@@ -313,10 +345,10 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
 
             edit_dialog.open()
 
-        def get_filtered():
-            items = get_all_inventory()
+        def get_filtered() -> list[dict[str, Any]]:
+            items = get_all_inventory(lab_id=cur_lab_id())
             q = clean_val(filters["q"]).lower()
-            out = []
+            out: list[dict[str, Any]] = []
             for it in items:
                 qty = float(it.get("quantite") or 0.0)
                 seuil = float(it.get("seuil_alerte") or 0.0)
@@ -332,7 +364,7 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
             return out
 
         def export_purchase_order(_e=None):
-            all_items = get_all_inventory()
+            all_items = get_all_inventory(lab_id=cur_lab_id())
             low_items = [it for it in all_items if float(it.get("quantite") or 0.0) <= float(it.get("seuil_alerte") or 0.0)]
             if not low_items:
                 ui.notify("Aucune substance en seuil critique : tout le stock est au vert !", type="positive")
@@ -357,10 +389,12 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
             )
 
         def refresh_table():
-            all_items = get_all_inventory()
-            qm_sub.options = [it["nom_substance"] for it in all_items]
-            qm_sub.update()
-            update_quick_preview()
+            active_lid = cur_lab_id()
+            all_items = get_all_inventory(lab_id=active_lid)
+            if qm_sub is not None:
+                qm_sub.options = [str(it["nom_substance"]) for it in all_items]
+                qm_sub.update()
+                update_quick_preview()
 
             items = get_filtered()
             low_count = sum(1 for it in items if float(it.get("quantite") or 0.0) <= float(it.get("seuil_alerte") or 0.0))
@@ -396,7 +430,7 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
             table_slot.clear()
             with table_slot:
                 if not items:
-                    safe_html('<div class="hud-card"><p class="muted-text">Aucune référence ne correspond à ce filtre.</p></div>')
+                    safe_html('<div class="hud-card"><p class="muted-text">Aucune référence dans l\'inventaire de ce laboratoire pour ce filtre.</p></div>')
                     return
 
                 with ui.element("div").classes("stock-table-wrap"):
@@ -436,7 +470,7 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                             safe_html(
                                 f'<div>'
                                 f'<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">'
-                                f'<strong style="font-size:0.93rem;color:var(--txt);">{html.escape(it["nom_substance"])}</strong>{st_badge}</div>'
+                                f'<strong style="font-size:0.93rem;color:var(--txt);">{html.escape(str(it["nom_substance"]))}</strong>{st_badge}</div>'
                                 f'<div class="muted-small" style="margin-top:2px;">{html.escape(clean_val(it.get("categorie")))} · d={dens:.2f}</div>'
                                 f'</div>'
                             )
@@ -456,37 +490,47 @@ def build_stocks_view(app_state: dict, on_data_changed=None):
                             safe_html(f'<div class="muted-small" style="color:var(--txt);">{html.escape(clean_val(it.get("emplacement")) or "N/A")}</div>')
 
                             with ui.element("div").style("display:flex;align-items:center;justify-content:flex-end;gap:5px;flex-wrap:wrap;"):
-                                _btn(
-                                    f"-{step:g}",
-                                    style="padding:4px 8px;font-size:0.74rem;font-family:'JetBrains Mono',monospace;",
-                                    on_click=lambda _e, i=it_id, d=-step: (adjust_inventory_quantity(i, d, operator=current_op()), notify_refresh()),
-                                )
-                                _btn(
-                                    f"+{step:g}",
-                                    style="padding:4px 8px;font-size:0.74rem;font-family:'JetBrains Mono',monospace;",
-                                    on_click=lambda _e, i=it_id, d=step: (adjust_inventory_quantity(i, d, operator=current_op()), notify_refresh()),
-                                )
+                                if not readonly:
+                                    _btn(
+                                        f"-{step:g}",
+                                        style="padding:4px 8px;font-size:0.74rem;font-family:'JetBrains Mono',monospace;",
+                                        on_click=lambda _e, i=it_id, d=-step, lab=active_lid: (
+                                            adjust_inventory_quantity(i, d, operator=current_op(), lab_id=lab),
+                                            notify_refresh(),
+                                        ),
+                                    )
+                                    _btn(
+                                        f"+{step:g}",
+                                        style="padding:4px 8px;font-size:0.74rem;font-family:'JetBrains Mono',monospace;",
+                                        on_click=lambda _e, i=it_id, d=step, lab=active_lid: (
+                                            adjust_inventory_quantity(i, d, operator=current_op(), lab_id=lab),
+                                            notify_refresh(),
+                                        ),
+                                    )
                                 _btn(
                                     "Historique",
                                     style="padding:4px 9px;font-size:0.74rem;",
                                     on_click=lambda _e, row=it: open_movements_modal(row),
                                 )
-                                _btn(
-                                    "Éditer",
-                                    style="padding:4px 9px;font-size:0.74rem;",
-                                    on_click=lambda _e, row=it: open_edit_modal(row),
-                                )
+                                if not readonly:
+                                    _btn(
+                                        "Éditer",
+                                        style="padding:4px 9px;font-size:0.74rem;",
+                                        on_click=lambda _e, row=it: open_edit_modal(row),
+                                    )
 
         def set_search(term: str):
             q_in.value = term
             filters["q"] = term
             refresh_table()
 
-        
+        focus_hook["set_search"] = set_search
+
         q_in.on_value_change(lambda e: (filters.update(q=e.value or ""), refresh_table()))
         cat_sel.on_value_change(lambda e: (filters.update(cat=e.value or "Toutes"), refresh_table()))
         low_chk.on_value_change(lambda e: (filters.update(low_only=bool(e.value)), refresh_table()))
-        btn_add.on("click", lambda _e: open_edit_modal(None))
+        if btn_add is not None:
+            btn_add.on("click", lambda _e: open_edit_modal(None))
         btn_order.on("click", export_purchase_order)
 
         refresh_table()
