@@ -266,7 +266,7 @@ def get_connection(sync: bool = True) -> _DBConn:
     if IS_POSTGRES:
         if psycopg is None or dict_row is None:
             raise RuntimeError("Le paquet 'psycopg[binary]' est requis lorsque DATABASE_URL est défini.")
-        raw = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10)
+        raw = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10)  # type: ignore[arg-type]
         return _DBConn(raw, is_pg=True, sync=False)
     raw = sqlite3.connect(DB_FILE, timeout=15)
     raw.row_factory = sqlite3.Row

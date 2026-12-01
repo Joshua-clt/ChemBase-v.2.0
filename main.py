@@ -2,13 +2,14 @@ import base64
 import hashlib
 import hmac
 import html
+import json
 import os
 import secrets
 import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Literal, cast
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -407,6 +408,41 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
     active_refresh_hooks: dict[str, Any] = {}
     dirty_tabs: set[str] = set()
 
+    flash_saved = app.storage.user.pop("flash_msg", None)
+    if isinstance(flash_saved, (list, tuple)) and len(flash_saved) == 2:
+        raw_t = str(flash_saved[0])
+        f_type: Literal["positive", "negative", "warning", "info", "ongoing"] = (
+            cast(Literal["positive", "negative", "warning", "info", "ongoing"], raw_t)
+            if raw_t in ("positive", "negative", "warning", "info", "ongoing")
+            else "info"
+        )
+        f_text = str(flash_saved[1])
+
+        def _show_flash() -> None:
+            ui.notify(f_text, type=f_type)
+
+        ui.timer(0.12, _show_flash, once=True)
+
+    def _redirect_home(
+        establish_username: str | None = None,
+        clear_cookie: bool = False,
+        flash: tuple[str, str] | None = None,
+    ):
+        if flash is not None:
+            app.storage.user["flash_msg"] = [flash[0], flash[1]]
+        if establish_username:
+            ticket = _sign_token("ticket", establish_username, 60)
+            url = f"/api/session/establish?token={urllib.parse.quote(ticket)}"
+            ui.run_javascript(
+                f'fetch({json.dumps(url)}, {{credentials: "same-origin"}}).finally(() => window.location.replace("/"));'
+            )
+        elif clear_cookie:
+            ui.run_javascript(
+                'fetch("/api/session/clear", {method: "POST", credentials: "same-origin"}).finally(() => window.location.replace("/"));'
+            )
+        else:
+            ui.run_javascript('window.location.replace("/");')
+
     def sync_http_cookie(username: str):
         ticket = _sign_token("ticket", username, 60)
         ui.run_javascript(
@@ -453,9 +489,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         state["tab"] = "recherche"
         app.storage.user["auth_username"] = ""
         app.storage.user["active_lab_id"] = None
-        clear_http_cookie()
-        ui.notify("Vous avez été déconnecté.", type="info")
-        render_auth_portal()
+        _redirect_home(clear_cookie=True, flash=("info", "Vous avez été déconnecté."))
 
     def enter_authenticated_area():
         auth_u = state.get("auth_user")
@@ -554,8 +588,10 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                                     state["username"] = str(user["username"])
                                     state["tab"] = "recherche"
                                     app.storage.user["auth_username"] = str(user["username"])
-                                    ui.notify(f"Bienvenue {user['username']}.", type="positive")
-                                    enter_authenticated_area()
+                                    _redirect_home(
+                                        establish_username=str(user["username"]),
+                                        flash=("positive", f"Bienvenue {user['username']}."),
+                                    )
 
                                 in_p.on("keydown.enter", do_login)
                                 with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:11px;font-size:0.9rem;").on("click", do_login):
@@ -586,13 +622,15 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                                         str(reg_u.value or ""),
                                         str(reg_p.value or ""),
                                     )
-                                    ui.notify(msg, type="positive" if ok else "negative")
-                                    if ok and new_user:
-                                        state["auth_user"] = new_user
-                                        state["username"] = str(new_user["username"])
-                                        state["tab"] = "recherche"
-                                        app.storage.user["auth_username"] = str(new_user["username"])
-                                        enter_authenticated_area()
+                                    if not ok or not new_user:
+                                        ui.notify(msg, type="negative")
+                                        return
+                                    app.storage.user["auth_username"] = str(new_user["username"])
+                                    app.storage.user["active_lab_id"] = None
+                                    _redirect_home(
+                                        establish_username=str(new_user["username"]),
+                                        flash=("positive", msg),
+                                    )
 
                                 reg_p2.on("keydown.enter", do_register)
                                 with ui.element("button").classes("glass-btn glass-btn-accent").style("width:100%;padding:11px;font-size:0.9rem;").on("click", do_register):
@@ -688,7 +726,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
         def on_ready(new_lab_id: int):
             app.storage.user["active_lab_id"] = int(new_lab_id)
-            enter_authenticated_area()
+            _redirect_home()
 
         with page_root:
             with ui.element("div").classes("auth-shell"):
@@ -771,10 +809,8 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                             safe_html("Fermer ✕")
 
                     def _on_new_lab(new_id: int):
-                        lab_mgr_dialog.close()
                         app.storage.user["active_lab_id"] = int(new_id)
-                        state["tab"] = "recherche"
-                        enter_authenticated_area()
+                        _redirect_home()
 
                     _build_create_join_cards(uid, _on_new_lab)
                 lab_mgr_dialog.open()
@@ -783,8 +819,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                 if int(target_lab_id) == cur_lab_id:
                     return
                 app.storage.user["active_lab_id"] = int(target_lab_id)
-                state["tab"] = "recherche"
-                enter_authenticated_area()
+                _redirect_home()
 
             def open_account_modal(_e=None):
                 account_body.clear()
@@ -1140,5 +1175,6 @@ if __name__ in {"__main__", "__mp_main__"}:
         dark=True,
         storage_secret=STORAGE_SECRET,
         reload=not IS_RENDER,
+        uvicorn_reload_excludes=".*, *.sqlite, *.sqlite-*, *.bak, .py[cod], .sw.*, ~*",
         show=not IS_RENDER,
     )

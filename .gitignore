@@ -1,0 +1,6 @@
+*.sqlite
+*.sqlite-*
+*.bak
+migrate_sqlite_to_pg.py
+__pycache__/
+.env
