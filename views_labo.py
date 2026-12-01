@@ -94,7 +94,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
         with confirm_body:
             safe_html(
                 '<div class="section-kicker" style="color:var(--danger);">CONFIRMATION REQUISE</div>'
-                f'<h2 style="margin:6px 0 8px 0;font-size:1.2rem;">Supprimer cet essai ?</h2>'
+                '<h2 style="margin:6px 0 8px 0;font-size:1.2rem;">Supprimer cet essai ?</h2>'
                 f'<p class="muted-text" style="margin-bottom:18px;">L\'archive « {html.escape(label_name)} » sera retirée définitivement du Cahier de Laboratoire.</p>'
             )
             with ui.element("div").style("display:flex;justify-content:flex-end;gap:10px;"):
@@ -154,7 +154,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                         format="%.2f",
                     ).props("outlined dense")
 
-                with ui.element("div").style("display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px;"):
+                with ui.element("div").classes("r-grid-4").style("margin-top:10px;"):
                     eq1 = ui.number(label="Éq. R1", value=1.0, min=0.01, step=0.1, format="%.2f").props("outlined dense")
                     eq2 = ui.number(label="Éq. R2", value=1.0, min=0.01, step=0.1, format="%.2f").props("outlined dense")
                     eq3 = ui.number(label="Éq. R3", value=0.1, min=0.0, step=0.05, format="%.2f").props("outlined dense")
@@ -192,7 +192,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                             safe_html(
                                 f'<div class="detail-box" style="margin-bottom:0;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">'
                                 f'<span class="muted-small">Rendement réel calculé</span>'
-                                f'<strong style="font-family:\'JetBrains Mono\',monospace;font-size:1.15rem;color:{col};">{rdt:.1f} %</strong>'
+                                f'<strong class="tabular-nums" style="font-family:\'JetBrains Mono\',monospace;font-size:1.15rem;color:{col};">{rdt:.1f} %</strong>'
                                 f'</div>'
                             )
 
@@ -345,10 +345,10 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                     m_txt = f"{it['mass_g']:.2f} g" if it["mass_g"] is not None else "N/A"
                     v_txt = f"{it['vol_ml']:.2f} mL" if it["vol_ml"] is not None else "—"
                     rows_html.append(
-                        f'<div class="kv-item" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;">'
+                        f'<div class="kv-item" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap;">'
                         f'<div><strong style="color:var(--txt);font-size:0.86rem;">{html.escape(it["nom"])}</strong>'
                         f'<div class="muted-small">{it["eq"]:g} éq · Stock : {html.escape(it["stock_str"])}</div></div>'
-                        f'<div style="text-align:right;font-family:\'JetBrains Mono\',monospace;">'
+                        f'<div class="tabular-nums" style="text-align:right;font-family:\'JetBrains Mono\',monospace;">'
                         f'<div style="color:var(--cyan);font-weight:700;">{m_txt}</div>'
                         f'<div class="muted-small">{v_txt} (d={it["dens"]:.2f})</div></div></div>'
                     )
@@ -488,7 +488,13 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
                         )
 
                 if not entries:
-                    safe_html('<div class="hud-card"><p class="muted-text">Aucun essai enregistré dans ce laboratoire pour le moment.</p></div>')
+                    safe_html(
+                        '<div class="empty-state">'
+                        '<div class="section-kicker">CAHIER VIERGE</div>'
+                        '<h3>Aucun essai enregistré dans ce laboratoire</h3>'
+                        '<p>Utilisez le calculateur stœchiométrique et le formulaire ci-dessus pour archiver votre première synthèse avec son rendement et vos spectres.</p>'
+                        '</div>'
+                    )
                     return
 
                 lab_q = f"?lab_id={active_lid}" if active_lid is not None else ""
@@ -524,7 +530,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
 
                         with ui.element("div").classes("hud-card").style("padding:14px 18px;"):
                             with ui.element("div").style("display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;"):
-                                with ui.element("div").style("flex:1;min-width:260px;"):
+                                with ui.element("div").style("flex:1;min-width:240px;"):
                                     safe_html(
                                         f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
                                         f'<strong style="font-size:1rem;color:var(--txt);">{html.escape(cible_lbl)}</strong>'
@@ -538,7 +544,7 @@ def build_labo_view(app_state: dict[str, Any], on_data_changed=None):
 
                                 with ui.element("div").style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;"):
                                     safe_html(
-                                        f'<div style="text-align:right;font-family:\'JetBrains Mono\',monospace;margin-right:4px;">'
+                                        f'<div class="tabular-nums" style="text-align:right;font-family:\'JetBrains Mono\',monospace;margin-right:4px;">'
                                         f'<div style="font-size:1.15rem;font-weight:700;color:var(--accent);">{float(ent.get("rendement_reel") or 0.0):.1f} %</div>'
                                         f'<div class="muted-small">{float(ent.get("masse_obtenue") or 0.0):.2f} g / {float(ent.get("masse_theorique") or 0.0):.2f} g</div>'
                                         f'</div>{print_link}{att_link}'

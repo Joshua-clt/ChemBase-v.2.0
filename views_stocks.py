@@ -1,4 +1,5 @@
 import html
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -33,6 +34,11 @@ def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str 
     return el
 
 
+def _norm_search(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", clean_val(text).lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
 def _convert_g_ml(qty: float, unite: str, densite: float) -> str:
     d = float(densite or 1.0)
     u = clean_val(unite).lower()
@@ -50,13 +56,14 @@ def _convert_g_ml(qty: float, unite: str, densite: float) -> str:
 
 
 def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
-    edit_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    # Panneaux latéraux glissants (Slide-over Drawers)
+    edit_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with edit_dialog:
-        edit_body = ui.element("div").classes("cb-inspector-card")
+        edit_body = ui.element("div").classes("cb-drawer-card cb-drawer-sm")
 
-    history_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    history_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with history_dialog:
-        history_body = ui.element("div").classes("cb-inspector-card")
+        history_body = ui.element("div").classes("cb-drawer-card cb-drawer-sm")
 
     confirm_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
     with confirm_dialog:
@@ -118,20 +125,23 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
         with history_body:
             with ui.element("div").classes("modal-head"):
                 with ui.element("div"):
-                    safe_html('<div class="section-kicker">TRAÇABILITÉ INVENTAIRE · JOURNAL DES MOUVEMENTS</div>')
+                    safe_html('<div class="section-kicker">TRAÇABILITÉ INVENTAIRE · MOUVEMENTS</div>')
                     safe_html(
-                        f'<h2 style="margin:4px 0 4px 0;font-size:1.3rem;">{html.escape(nom)}</h2>'
-                        f'<div class="muted-small">Stock actuel : <strong style="color:var(--cyan);">{qty:g} {html.escape(unit)}</strong> '
+                        f'<h2 style="margin:4px 0 4px 0;font-size:1.25rem;">{html.escape(nom)}</h2>'
+                        f'<div class="muted-small tabular-nums">Stock actuel : <strong style="color:var(--cyan);">{qty:g} {html.escape(unit)}</strong> '
                         f'({_convert_g_ml(qty, unit, dens)}) · Emplacement : {html.escape(clean_val(item.get("emplacement")) or "N/A")}</div>'
                     )
                 with ui.element("div").style("display:flex;gap:8px;flex-wrap:wrap;"):
-                    safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{label_url}" target="_blank">Étiquette flacon</a>')
+                    safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{label_url}" target="_blank">Étiquette ↗</a>')
                     _btn("Fermer ✕", on_click=lambda _e: history_dialog.close())
 
             if not moves:
                 safe_html(
-                    '<div class="detail-box"><p class="muted-text">Aucun mouvement encore enregistré pour cette substance. '
-                    'Les prochains prélèvements, réapprovisionnements et déductions du calculateur apparaîtront ici.</p></div>'
+                    '<div class="empty-state" style="padding:26px 18px;">'
+                    '<div class="section-kicker">AUCUN HISTORIQUE</div>'
+                    '<h3>Aucun mouvement enregistré</h3>'
+                    '<p>Les prochains prélèvements, réapprovisionnements et déductions du calculateur apparaîtront ici.</p>'
+                    '</div>'
                 )
             else:
                 rows_html = []
@@ -147,7 +157,7 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
                         f'<div><strong style="color:var(--txt);font-size:0.86rem;">{html.escape(clean_val(mv.get("motif")))}</strong>'
                         f'<div class="muted-small">Par {html.escape(clean_val(mv.get("operateur")))} · {html.escape(clean_val(mv.get("timestamp")))}</div></div>'
                         f'</div>'
-                        f'<div style="font-family:\'JetBrains Mono\',monospace;font-size:0.84rem;color:var(--cyan);">'
+                        f'<div class="tabular-nums" style="font-family:\'JetBrains Mono\',monospace;font-size:0.84rem;color:var(--cyan);">'
                         f'Solde : {float(mv.get("quantite_apres") or 0.0):g} {html.escape(u_mv)}</div></div>'
                     )
                 safe_html("".join(rows_html))
@@ -174,7 +184,7 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
                     '<h2 style="margin:2px 0 0 0;">Prélever ou Réapprovisionner en un geste</h2>'
                     '<span class="muted-small">Conversion automatique g ↔ mL et journalisation par substance</span></div>'
                 )
-                with ui.element("div").style("display:grid;grid-template-columns:2fr 0.9fr 0.7fr auto auto;gap:10px;align-items:center;"):
+                with ui.element("div").classes("r-grid-quickmove"):
                     qm_sub = ui.select(
                         sub_names,
                         value=sub_names[0] if sub_names else None,
@@ -191,15 +201,18 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
             btn_take = None
             btn_put = None
 
-        grid_cols = "2fr 1.2fr auto auto" if readonly else "2fr 1.2fr auto auto auto"
-        with ui.element("div").style(f"display:grid;grid-template-columns:{grid_cols};gap:10px;align-items:center;margin-bottom:12px;"):
-            q_in = ui.input(placeholder="Filtrer le tableau par substance ou emplacement...").props("outlined dense clearable")
-            cat_sel = ui.select(["Toutes"] + CATEGORIES, value="Toutes", label="Catégorie").props("outlined dense")
-            low_chk = ui.checkbox("Alertes uniquement")
-            btn_add = None if readonly else _btn("+ Nouvelle référence", classes="glass-btn glass-btn-accent", style="height:40px;")
-            btn_order = _btn("Bon de commande (.xls)", style="height:40px;")
+        # Barre de filtres fixe (sticky) sous la topbar
+        filter_cls = "r-grid-stock-filters-ro" if readonly else "r-grid-stock-filters"
+        with ui.element("div").classes("sticky-bar"):
+            with ui.element("div").classes(filter_cls):
+                q_in = ui.input(placeholder="Filtrer par substance, catégorie ou emplacement...").props("outlined dense clearable")
+                cat_sel = ui.select(["Toutes"] + CATEGORIES, value="Toutes", label="Catégorie").props("outlined dense")
+                low_chk = ui.checkbox("Alertes uniquement")
+                btn_add = None if readonly else _btn("+ Référence", classes="glass-btn glass-btn-accent", style="height:40px;")
+                btn_order = _btn("Bon de commande (.xls)", style="height:40px;")
 
-        summary_slot = ui.element("div").classes("catalog-meta-row")
+            summary_slot = ui.element("div").classes("catalog-meta-row").style("margin-top:10px;margin-bottom:0;")
+
         table_slot = ui.element("div")
 
         def update_quick_preview(_e=None):
@@ -218,7 +231,7 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
             equiv = _convert_g_ml(qty, unit, dens)
             with qm_info_slot:
                 safe_html(
-                    f'<span class="muted-small">Stock actuel : '
+                    f'<span class="muted-small tabular-nums">Stock actuel : '
                     f'<strong style="color:var(--txt);font-family:\'JetBrains Mono\',monospace;">{qty:g} {html.escape(unit)}</strong> '
                     f'<span style="color:var(--cyan);">({html.escape(equiv)})</span> · '
                     f'Densité : {dens:.2f} g/mL · Seuil critique : {seuil:g} {html.escape(unit)} · '
@@ -261,8 +274,8 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
                 with ui.element("div").classes("modal-head"):
                     with ui.element("div"):
                         safe_html('<div class="section-kicker">GESTION DE STOCK &amp; DENSITÉ</div>')
-                        title_txt = f"Modifier : {html.escape(str(item['nom_substance']))}" if item is not None else "Ajouter une référence à l'inventaire"
-                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.3rem;">{title_txt}</h2>')
+                        title_txt = f"Modifier : {html.escape(str(item['nom_substance']))}" if item is not None else "Ajouter une référence"
+                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.25rem;">{title_txt}</h2>')
                     _btn("Fermer ✕", on_click=lambda _e: edit_dialog.close())
 
                 with ui.element("div").classes("form-grid-2"):
@@ -287,7 +300,7 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
                         safe_html(
                             f'<div class="detail-box" style="margin-bottom:0;padding:10px 14px;">'
                             f'<span class="muted-small">Équivalence masse / volume : </span>'
-                            f'<strong style="color:var(--cyan);font-family:\'JetBrains Mono\',monospace;">{q_v:g} {html.escape(u_v)} {html.escape(equiv)}</strong>'
+                            f'<strong class="tabular-nums" style="color:var(--cyan);font-family:\'JetBrains Mono\',monospace;">{q_v:g} {html.escape(u_v)} {html.escape(equiv)}</strong>'
                             f' <span class="muted-small">(d = {d_v:.2f} g/mL)</span></div>'
                         )
 
@@ -345,20 +358,26 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
 
             edit_dialog.open()
 
-        def get_filtered() -> list[dict[str, Any]]:
-            items = get_all_inventory(lab_id=cur_lab_id())
-            q = clean_val(filters["q"]).lower()
+        def reset_filters(_e=None):
+            q_in.value = ""
+            cat_sel.value = "Toutes"
+            low_chk.value = False
+            filters.update(q="", cat="Toutes", low_only=False)
+            refresh_table()
+
+        def get_filtered(all_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            q_norm = _norm_search(str(filters["q"]))
             out: list[dict[str, Any]] = []
-            for it in items:
+            for it in all_items:
                 qty = float(it.get("quantite") or 0.0)
                 seuil = float(it.get("seuil_alerte") or 0.0)
                 if filters["low_only"] and qty > seuil:
                     continue
                 if filters["cat"] != "Toutes" and clean_val(it.get("categorie")) != filters["cat"]:
                     continue
-                if q:
-                    blob = f"{clean_val(it.get('nom_substance'))} {clean_val(it.get('emplacement'))} {clean_val(it.get('categorie'))}".lower()
-                    if q not in blob:
+                if q_norm:
+                    blob = _norm_search(f"{clean_val(it.get('nom_substance'))} {clean_val(it.get('emplacement'))} {clean_val(it.get('categorie'))}")
+                    if q_norm not in blob:
                         continue
                 out.append(it)
             return out
@@ -396,41 +415,60 @@ def build_stocks_view(app_state: dict[str, Any], on_data_changed=None):
                 qm_sub.update()
                 update_quick_preview()
 
-            items = get_filtered()
+            items = get_filtered(all_items)
             low_count = sum(1 for it in items if float(it.get("quantite") or 0.0) <= float(it.get("seuil_alerte") or 0.0))
+            has_filter = bool(filters["q"] or filters["cat"] != "Toutes" or filters["low_only"])
 
             summary_slot.clear()
             with summary_slot:
-                safe_html(f"<span>{len(items)} RÉFÉRENCE(S) · {low_count} EN ALERTE CRITIQUE / RUPTURE · CLIC SUR « HISTORIQUE » POUR LA TRAÇABILITÉ</span>")
-                _btn(
-                    "Export Inventaire complet (.xls)",
-                    style="padding:4px 10px;font-size:0.72rem;",
-                    on_click=lambda _e: ui.download(
-                        export_styled_table(
-                            [
-                                {
-                                    "Substance": x["nom_substance"],
-                                    "Catégorie": x["categorie"],
-                                    "Quantité": x["quantite"],
-                                    "Unité": x["unite"],
-                                    "Densité (g/mL)": x["densite"],
-                                    "Seuil alerte": x["seuil_alerte"],
-                                    "Emplacement": x["emplacement"],
-                                    "Dernière MAJ": x["derniere_maj"],
-                                }
-                                for x in items
-                            ],
-                            ["Substance", "Catégorie", "Quantité", "Unité", "Densité (g/mL)", "Seuil alerte", "Emplacement", "Dernière MAJ"],
-                            title="Inventaire Complet ChemBase",
+                safe_html(f"<span>{len(items)} RÉFÉRENCE(S) · {low_count} EN ALERTE / RUPTURE</span>")
+                with ui.element("div").style("display:flex;gap:8px;flex-wrap:wrap;align-items:center;"):
+                    if has_filter:
+                        _btn("Réinitialiser", style="padding:3px 9px;font-size:0.71rem;", on_click=reset_filters)
+                    _btn(
+                        "Export Inventaire (.xls)",
+                        style="padding:3px 10px;font-size:0.71rem;",
+                        on_click=lambda _e: ui.download(
+                            export_styled_table(
+                                [
+                                    {
+                                        "Substance": x["nom_substance"],
+                                        "Catégorie": x["categorie"],
+                                        "Quantité": x["quantite"],
+                                        "Unité": x["unite"],
+                                        "Densité (g/mL)": x["densite"],
+                                        "Seuil alerte": x["seuil_alerte"],
+                                        "Emplacement": x["emplacement"],
+                                        "Dernière MAJ": x["derniere_maj"],
+                                    }
+                                    for x in items
+                                ],
+                                ["Substance", "Catégorie", "Quantité", "Unité", "Densité (g/mL)", "Seuil alerte", "Emplacement", "Dernière MAJ"],
+                                title="Inventaire Complet ChemBase",
+                            ),
+                            "ChemBase_Inventaire.xls",
                         ),
-                        "ChemBase_Inventaire.xls",
-                    ),
-                )
+                    )
 
             table_slot.clear()
             with table_slot:
                 if not items:
-                    safe_html('<div class="hud-card"><p class="muted-text">Aucune référence dans l\'inventaire de ce laboratoire pour ce filtre.</p></div>')
+                    with ui.element("div").classes("empty-state"):
+                        if not all_items:
+                            safe_html(
+                                '<div class="section-kicker">INVENTAIRE VIDE</div>'
+                                '<h3>Aucune substance référencée dans ce laboratoire</h3>'
+                                '<p>Ajoutez une première référence de réactif ou de solvant, ou publiez une fiche dans le Catalogue pour synchroniser automatiquement le stock.</p>'
+                            )
+                            if not readonly:
+                                _btn("+ Ajouter ma première référence", classes="glass-btn glass-btn-accent", on_click=lambda _e: open_edit_modal(None))
+                        else:
+                            safe_html(
+                                '<div class="section-kicker">AUCUN RÉSULTAT</div>'
+                                '<h3>Aucune référence ne correspond à ce filtre</h3>'
+                                '<p>Modifiez le terme recherché ou réinitialisez les filtres actifs.</p>'
+                            )
+                            _btn("Réinitialiser les filtres", classes="glass-btn glass-btn-accent", on_click=reset_filters)
                     return
 
                 with ui.element("div").classes("stock-table-wrap"):

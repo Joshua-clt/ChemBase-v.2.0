@@ -77,17 +77,18 @@ def _extract_yield_number(val: str) -> float | None:
 
 
 def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=None):
-    edit_fiche_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    # Panneaux latéraux glissants (Slide-over Drawers)
+    edit_fiche_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with edit_fiche_dialog:
-        edit_fiche_body = ui.element("div").classes("cb-modal-card")
+        edit_fiche_body = ui.element("div").classes("cb-drawer-card")
 
-    member_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    member_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with member_dialog:
-        member_body = ui.element("div").classes("cb-inspector-card").style("width:min(480px, 92vw) !important;")
+        member_body = ui.element("div").classes("cb-drawer-card cb-drawer-sm")
 
-    reset_pwd_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    reset_pwd_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with reset_pwd_dialog:
-        reset_pwd_body = ui.element("div").classes("cb-inspector-card").style("width:min(460px, 92vw) !important;")
+        reset_pwd_body = ui.element("div").classes("cb-drawer-card cb-drawer-sm")
 
     confirm_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
     with confirm_dialog:
@@ -342,7 +343,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
         return refresh_analytics
 
     # ------------------------------------------------------------------
-    # ONGLET 6 : ADMINISTRATION DU LABORATOIRE (ISOLÉ PAR LAB_ID)
+    # ONGLET 6 : ADMINISTRATION DU LABORATOIRE (TIROIRS + GRILLES RESPONSIVES)
     # ------------------------------------------------------------------
     def render_admin_tab():
         admin_root = ui.element("div")
@@ -364,7 +365,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 with ui.element("div").classes("modal-head"):
                     with ui.element("div"):
                         safe_html('<div class="section-kicker">ÉDITION DE FICHE · TRAÇABILITÉ AUDIT</div>')
-                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.35rem;">Modifier : {html.escape(clean_val(row.get("Produit final")))}</h2>')
+                        safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.3rem;">Modifier : {html.escape(clean_val(row.get("Produit final")))}</h2>')
                     _btn("Fermer ✕", on_click=lambda _e: edit_fiche_dialog.close())
 
                 with ui.element("div").classes("form-grid-2"):
@@ -519,9 +520,9 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
             if not cur_auth or lab_role not in ("owner", "admin"):
                 with admin_root:
                     safe_html(
-                        '<div class="hud-card"><div class="section-kicker">ACCÈS RESTREINT</div>'
-                        '<h2>Espace réservé aux Responsables du laboratoire</h2>'
-                        '<p class="muted-text">Votre rôle dans cet espace ne dispose pas des droits d\'administration.</p></div>'
+                        '<div class="empty-state"><div class="section-kicker">ACCÈS RESTREINT</div>'
+                        '<h3>Espace réservé aux Responsables du laboratoire</h3>'
+                        '<p>Votre rôle dans cet espace ne dispose pas des droits d\'administration.</p></div>'
                     )
                 return
 
@@ -555,7 +556,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 unread_alerts = get_stock_alerts(unread_only=True, lab_id=lid)
                 pending_resets = get_pending_password_resets(lab_id=lid) if is_owner else []
 
-                with ui.element("div").classes("hud-card").style("padding:14px 18px;margin-bottom:16px;"):
+                with ui.element("div").classes("sticky-bar"):
                     role_lbl = ROLE_LABELS.get(lab_role, lab_role).upper()
                     root_pill = '<span class="root-badge">FONDATEUR DU LABO</span>' if is_owner else f'<span class="mono-tag">{html.escape(role_lbl)}</span>'
                     safe_html(
@@ -579,13 +580,13 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                         sub_tabs.append(("users", u_lbl))
                         sub_tabs.append(("system", "Base, Sauvegarde & API"))
 
-                    with ui.element("div").style("display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;"):
+                    with ui.element("div").style("display:flex;gap:7px;flex-wrap:wrap;margin-top:10px;"):
                         for s_key, s_lbl in sub_tabs:
                             cls = "glass-btn glass-btn-accent" if sub_state["section"] == s_key else "glass-btn"
                             _btn(
                                 html.escape(s_lbl),
                                 classes=cls,
-                                style="padding:6px 13px;font-size:0.80rem;",
+                                style="padding:5px 12px;font-size:0.78rem;",
                                 on_click=lambda _e, k=s_key: (sub_state.update(section=k), refresh_admin()),
                             )
 
@@ -594,7 +595,13 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                 # --- SECTION 1 : MODÉRATION ---
                 if sec == "moderation":
                     if not pending_list:
-                        safe_html('<div class="hud-card"><p class="muted-text">Aucune fiche en attente de validation dans ce laboratoire.</p></div>')
+                        safe_html(
+                            '<div class="empty-state">'
+                            '<div class="section-kicker">FILE À JOUR</div>'
+                            '<h3>Aucune fiche en attente de validation</h3>'
+                            '<p>Toutes les propositions soumises par les chercheurs de ce laboratoire ont déjà été traitées.</p>'
+                            '</div>'
+                        )
                     else:
                         with ui.element("div").style("display:flex;flex-direction:column;gap:12px;"):
                             for item in pending_list:
@@ -660,7 +667,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                                     f'<span class="stock-pill {pill_cls}">{html.escape(lvl)}</span>'
                                     f'<strong style="color:var(--txt);">{html.escape(clean_val(al.get("nom_substance")))}</strong>'
                                     f'{unread_tag}</div>'
-                                    f'<div class="muted-small" style="font-family:\'JetBrains Mono\',monospace;">'
+                                    f'<div class="muted-small tabular-nums" style="font-family:\'JetBrains Mono\',monospace;">'
                                     f'{al["quantite"]:g} {html.escape(clean_val(al.get("unite")))} (seuil {al["seuil"]:g}) · {html.escape(clean_val(al.get("timestamp")))}'
                                     f'</div></div>'
                                 )
@@ -724,7 +731,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                             '<h2>Activité du Laboratoire</h2>'
                             '<p class="muted-small" style="margin-bottom:14px;">Connexions, arrivées, prélèvements de stock, essais paillasse et propositions dans cet espace.</p>'
                         )
-                        with ui.element("div").style("display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;margin-bottom:14px;"):
+                        with ui.element("div").classes("r-grid-activity"):
                             sel_u = ui.select(known_users, value=act_filters["user"], label="Filtrer par membre").props("outlined dense")
                             sel_c = ui.select(ACTIVITY_CATEGORIES, value=act_filters["cat"], label="Filtrer par catégorie").props("outlined dense")
                             _btn("Actualiser", style="height:40px;", on_click=lambda _e: refresh_admin())
@@ -832,7 +839,7 @@ def build_analytics_and_admin_views(app_state: dict[str, Any], on_data_changed=N
                             f'<div class="kv-val" style="font-family:\'JetBrains Mono\',monospace;color:var(--accent);font-size:1.05rem;">{html.escape(inv_code)}</div></div>'
                             f'<span class="mono-tag">Copier ⧉</span></div>'
                         )
-                        with ui.element("div").style("display:grid;grid-template-columns:1.2fr 1fr auto auto auto;gap:10px;align-items:center;"):
+                        with ui.element("div").classes("r-grid-admin-lab"):
                             in_lab_name = ui.input(label="Nom du laboratoire", value=str(reg_cfg.get("name") or lab_name)).props("outlined dense")
                             in_lab_code = ui.input(label="Code d'invitation", value=inv_code).props("outlined dense")
                             sw_reg_open = ui.switch("Invitations ouvertes", value=bool(reg_cfg["open"]))

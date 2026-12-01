@@ -1,16 +1,16 @@
 import html
 import json
 import re
+import unicodedata
 import urllib.parse
 from typing import Any
 
-from nicegui import run, ui
+from nicegui import app, run, ui
 
 from chem_data import (
     BASE_COLS,
     FAST_SMILES_MAP,
     GENERAL_RXN_SCHEMES,
-    HEX_WATERMARK_SVG,
     REACTION_DETAILS,
     SGH_DICT,
     build_specific_reaction_smiles,
@@ -38,6 +38,11 @@ from theme import safe_html
 
 SGH_OPTIONS = [f"{code} - {lbl}" for code, (lbl, _fn) in SGH_DICT.items()]
 SORT_OPTIONS = ["Nom (A → Z)", "Meilleur rendement", "Réalisables d'abord"]
+VIEW_MODES = [
+    ("cards", "Cartes"),
+    ("table", "Tableau"),
+    ("split", "Vue scindée"),
+]
 
 
 def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str = "", props: str = ""):
@@ -51,6 +56,11 @@ def _btn(label_html: str, classes: str = "glass-btn", on_click=None, style: str 
     with el:
         safe_html(label_html)
     return el
+
+
+def _norm_search(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", clean_val(text).lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
 def _copy_onclick(value: str, label: str = "") -> str:
@@ -137,15 +147,17 @@ def _reactant_skeleton_html() -> str:
 
 
 def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=None, on_launch_in_labo=None):
-    fiche_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    # Panneaux latéraux glissants (Slide-over Drawers)
+    fiche_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with fiche_dialog:
-        fiche_body = ui.element("div").classes("cb-modal-card")
+        fiche_body = ui.element("div").classes("cb-drawer-card")
 
-    inspector_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
+    inspector_dialog = ui.dialog().props('position="right" full-height transition-show="slide-left" transition-hide="slide-right"')
     with inspector_dialog:
-        inspector_body = ui.element("div").classes("cb-inspector-card")
+        inspector_body = ui.element("div").classes("cb-drawer-card cb-drawer-sm")
 
     prefill_bridge: dict[str, Any] = {"fn": None}
+    render_tokens: dict[str, int] = {"drawer": 0, "split": 0, "inspector": 0}
 
     def cur_lab_id() -> int | None:
         lid = app_state.get("lab_id")
@@ -180,13 +192,13 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         with inspector_body:
             with ui.element("div").classes("modal-head"):
                 with ui.element("div"):
-                    safe_html('<div class="section-kicker">VUE INSPECTEUR · MÉCANISME RÉACTIONNEL</div>')
-                    safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.35rem;">{html.escape(rx_clean)}</h2>')
+                    safe_html('<div class="section-kicker">INSPECTEUR · MÉCANISME RÉACTIONNEL</div>')
+                    safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.28rem;">{html.escape(rx_clean)}</h2>')
                 _btn("Fermer ✕", on_click=lambda _e: inspector_dialog.close())
 
             if scheme:
                 rxn_smi, rxn_eq = scheme
-                svg_url = get_vector_depict_url(rxn_smi, style="cow", w=620, h=170, zoom=2.3) or ""
+                svg_url = get_vector_depict_url(rxn_smi, style="cow", w=540, h=160, zoom=2.3) or ""
                 safe_html(
                     f"""
                     <div class="detail-box">
@@ -237,6 +249,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         inspector_dialog.open()
 
     async def open_reactant_inspector(reactant_name: str):
+        render_tokens["inspector"] += 1
+        my_tok = render_tokens["inspector"]
         lid = cur_lab_id()
         rea_clean = clean_val(reactant_name)
         inv_map = get_inventory_map(lab_id=lid)
@@ -250,8 +264,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         with inspector_body:
             with ui.element("div").classes("modal-head"):
                 with ui.element("div"):
-                    safe_html('<div class="section-kicker">VUE INSPECTEUR · RÉACTIF &amp; SÉCURITÉ</div>')
-                    safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.35rem;">{html.escape(rea_clean)}</h2>')
+                    safe_html('<div class="section-kicker">INSPECTEUR · RÉACTIF &amp; SÉCURITÉ</div>')
+                    safe_html(f'<h2 style="margin:4px 0 0 0;font-size:1.28rem;">{html.escape(rea_clean)}</h2>')
                 _btn("Fermer ✕", on_click=lambda _e: inspector_dialog.close())
 
             content_slot = ui.element("div")
@@ -262,6 +276,9 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
 
         data = await run.io_bound(fetch_reactant_inspector_data, rea_clean)
         pc_url, sig_url = await run.io_bound(get_safety_fds_links, clean_val(data.get("cas")), rea_clean)
+        if my_tok != render_tokens["inspector"]:
+            return
+
         depict_url = (get_vector_depict_url(data["smiles"], style="cow", w=260, h=190, zoom=2.6) or "") if data.get("smiles") else ""
         stock_html = _stock_badge_html(rea_clean, inv_map) or '<span class="stock-pill stock-empty">Non référencé en stock</span>'
 
@@ -294,57 +311,60 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
         if sig_url:
             fds_btns += f'<a class="glass-btn" style="text-decoration:none;" href="{sig_url}" target="_blank">FDS Sigma-Aldrich ↗</a>'
 
-        content_slot.clear()
-        with content_slot:
-            with ui.element("div").classes("modal-grid"):
-                with ui.element("div"):
+        try:
+            content_slot.clear()
+            with content_slot:
+                if depict_url:
                     safe_html(
                         f"""
                         <div class="detail-box">
-                          <div class="detail-title">Identité &amp; Constantes</div>
-                          <div class="kv-grid">
-                            {form_cell}
-                            <div class="kv-item"><div class="kv-label">Masse molaire</div><div class="kv-val">{html.escape(clean_val(data.get('masse_molaire')) or 'N/A')}</div></div>
-                            <div class="kv-item"><div class="kv-label">Densité</div><div class="kv-val">{html.escape(clean_val(data.get('densite')) or 'N/A')}</div></div>
-                            {cas_cell}
+                          <div class="detail-title">Structure 2D</div>
+                          <div class="rxn-canvas-box" style="min-height:175px;">
+                            <img class="mol-2d-adaptive" src="{depict_url}" alt="{html.escape(rea_clean)}" />
                           </div>
-                          {iupac_html}
-                          <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <span class="muted-small">Stock laboratoire :</span> {stock_html}
-                          </div>
-                        </div>
-                        <div class="detail-box">
-                          <div class="detail-title">Dangers SGH, Étiquette &amp; FDS</div>
-                          {render_pictograms_html(clean_val(data.get("pictos")))}
-                          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">{fds_btns}</div>
                         </div>
                         """
                     )
+                safe_html(
+                    f"""
+                    <div class="detail-box">
+                      <div class="detail-title">Identité &amp; Constantes</div>
+                      <div class="kv-grid">
+                        {form_cell}
+                        <div class="kv-item"><div class="kv-label">Masse molaire</div><div class="kv-val">{html.escape(clean_val(data.get('masse_molaire')) or 'N/A')}</div></div>
+                        <div class="kv-item"><div class="kv-label">Densité</div><div class="kv-val">{html.escape(clean_val(data.get('densite')) or 'N/A')}</div></div>
+                        {cas_cell}
+                      </div>
+                      {iupac_html}
+                      <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="muted-small">Stock laboratoire :</span> {stock_html}
+                      </div>
+                    </div>
+                    <div class="detail-box">
+                      <div class="detail-title">Dangers SGH, Étiquette &amp; FDS</div>
+                      {render_pictograms_html(clean_val(data.get("pictos")))}
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">{fds_btns}</div>
+                    </div>
+                    """
+                )
+                with ui.element("div").classes("detail-box"):
+                    safe_html(f'<div class="detail-title">Utilisé dans {len(used_in)} synthèse(s)</div>')
+                    with ui.element("div").style("display:flex;flex-wrap:wrap;gap:8px;"):
+                        for rel in used_in:
+                            p_lbl = clean_val(rel.get("Produit final"))
+                            _btn(
+                                f"<span>{html.escape(p_lbl)}</span>",
+                                classes="rea-pill-click",
+                                on_click=make_open_fiche_handler(rel, close_inspector=True),
+                            )
+        except RuntimeError:
+            pass
 
-                with ui.element("div"):
-                    if depict_url:
-                        safe_html(
-                            f"""
-                            <div class="detail-box">
-                              <div class="detail-title">Structure 2D</div>
-                              <div class="rxn-canvas-box" style="min-height:190px;">
-                                <img class="mol-2d-adaptive" src="{depict_url}" alt="{html.escape(rea_clean)}" />
-                              </div>
-                            </div>
-                            """
-                        )
-                    with ui.element("div").classes("detail-box"):
-                        safe_html(f'<div class="detail-title">Utilisé dans {len(used_in)} synthèse(s)</div>')
-                        with ui.element("div").style("display:flex;flex-wrap:wrap;gap:8px;"):
-                            for rel in used_in:
-                                p_lbl = clean_val(rel.get("Produit final"))
-                                _btn(
-                                    f"<span>{html.escape(p_lbl)}</span>",
-                                    classes="rea-pill-click",
-                                    on_click=make_open_fiche_handler(rel, close_inspector=True),
-                                )
+    async def populate_fiche_container(container: Any, row: dict[str, Any], in_drawer: bool = True):
+        token_key = "drawer" if in_drawer else "split"
+        render_tokens[token_key] += 1
+        my_tok = render_tokens[token_key]
 
-    async def open_fiche(row: dict[str, Any]):
         lid = cur_lab_id()
         sid = row.get("id")
         prod = clean_val(row.get("Produit final")) or "Molécule"
@@ -397,39 +417,41 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             f"&op={op_enc}"
         )
         lab_q = f"?lab_id={lid}" if lid is not None else ""
-        print_url = f"/api/print/fiche/{int(sid)}{lab_q}" if sid else ""
+        print_url = f"/api/print/fiche/{int(sid)}{lab_q}" if sid is not None else ""
 
         def launch_labo(_e=None):
-            fiche_dialog.close()
+            if in_drawer:
+                fiche_dialog.close()
             if callable(on_launch_in_labo):
                 on_launch_in_labo(prod)
 
-        fiche_body.clear()
-        with fiche_body:
+        container.clear()
+        with container:
             with ui.element("div").classes("modal-head"):
                 with ui.element("div"):
                     safe_html('<div class="section-kicker">SPÉCIFICATION TECHNIQUE &amp; SYNTHÈSE</div>')
                     safe_html(
-                        f'<h2 style="margin:4px 0 4px 0;font-size:1.45rem;">{html.escape(prod)}</h2>'
+                        f'<h2 style="margin:4px 0 4px 0;font-size:1.38rem;">{html.escape(prod)}</h2>'
                         f'<div class="mol-subrow">{cas_tag}{smi_tag}{rdt_tag}{_stock_badge_html(prod, inv_map)}{feas_pill}</div>'
                     )
                 with ui.element("div").style("display:flex;gap:7px;flex-wrap:wrap;align-items:center;"):
                     _btn(
-                        "Lancer dans le Cahier de Labo",
+                        "Lancer au Cahier",
                         classes="glass-btn glass-btn-accent",
                         on_click=launch_labo,
                     )
-                    safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{label_url}" target="_blank">Étiquette flacon</a>')
+                    safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{label_url}" target="_blank">Étiquette</a>')
                     if print_url:
-                        safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{print_url}" target="_blank">Imprimer / PDF</a>')
+                        safe_html(f'<a class="glass-btn" style="text-decoration:none;" href="{print_url}" target="_blank">PDF</a>')
                     else:
                         _btn(
-                            "Exporter HTML",
+                            "HTML",
                             on_click=lambda _e, r=row, p=prod: ui.download(
                                 generate_molecule_html(r), f"Fiche_{sanitize_filename(p)}.html"
                             ),
                         )
-                    _btn("Fermer ✕", on_click=lambda _e: fiche_dialog.close())
+                    if in_drawer:
+                        _btn("Fermer ✕", on_click=lambda _e: fiche_dialog.close())
 
             if feas["has_missing"]:
                 safe_html(
@@ -496,8 +518,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                         with ui.element("div").style("display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;"):
                             safe_html('<div class="detail-title" style="margin:0;">Visualisation Moléculaire</div>')
                             with ui.element("div").style("display:flex;gap:6px;"):
-                                btn_2d = _btn("Structure 2D", style="padding:4px 10px;font-size:0.74rem;")
-                                btn_3d = _btn("Modèle 3D", style="padding:4px 10px;font-size:0.74rem;")
+                                btn_2d = _btn("2D", style="padding:4px 10px;font-size:0.74rem;")
+                                btn_3d = _btn("3D", style="padding:4px 10px;font-size:0.74rem;")
 
                         mol_view_slot = ui.element("div")
 
@@ -507,12 +529,12 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                                 if viewer_mode["mode"] == "2d":
                                     if img_2d:
                                         safe_html(
-                                            f'<div class="rxn-canvas-box" style="min-height:245px;">'
-                                            f'<img class="mol-2d-adaptive" style="max-height:220px;" src="{img_2d}" alt="{html.escape(prod)}" />'
+                                            f'<div class="rxn-canvas-box" style="min-height:220px;">'
+                                            f'<img class="mol-2d-adaptive" style="max-height:200px;" src="{img_2d}" alt="{html.escape(prod)}" />'
                                             f'</div>'
                                         )
                                     else:
-                                        safe_html('<div class="rxn-canvas-box" style="min-height:245px;"><span class="muted-small">Structure 2D indisponible</span></div>')
+                                        safe_html('<div class="rxn-canvas-box" style="min-height:220px;"><span class="muted-small">Structure 2D indisponible</span></div>')
                                 else:
                                     d_flag = 1 if app_state.get("dark", True) else 0
                                     src = f"/api/3d?cas={urllib.parse.quote(cas)}&dark={d_flag}"
@@ -547,51 +569,60 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                             """
                         )
 
-        fiche_dialog.open()
+        if in_drawer:
+            fiche_dialog.open()
 
         rxn_smi = await run.io_bound(build_specific_reaction_smiles, row)
         pc_url, sig_url = await run.io_bound(get_safety_fds_links, cas, prod)
         dens = await run.io_bound(get_density_from_pubchem, cas or prod)
+        if my_tok != render_tokens[token_key]:
+            return
 
-        rxn_slot.clear()
-        with rxn_slot:
-            if rxn_smi:
-                rxn_svg = get_vector_depict_url(rxn_smi, style="cow", w=580, h=155, zoom=2.3) or ""
-                safe_html(f'<div class="rxn-canvas-box"><img class="rxn-svg-adaptive" src="{rxn_svg}" alt="Équation" /></div>')
-            else:
-                safe_html('<div class="rxn-canvas-box"><span class="muted-small">Équation vectorielle non générable pour ces réactifs.</span></div>')
+        try:
+            rxn_slot.clear()
+            with rxn_slot:
+                if rxn_smi:
+                    rxn_svg = get_vector_depict_url(rxn_smi, style="cow", w=560, h=150, zoom=2.3) or ""
+                    safe_html(f'<div class="rxn-canvas-box"><img class="rxn-svg-adaptive" src="{rxn_svg}" alt="Équation" /></div>')
+                else:
+                    safe_html('<div class="rxn-canvas-box"><span class="muted-small">Équation vectorielle non générable pour ces réactifs.</span></div>')
 
-        fds_links = ""
-        if pc_url:
-            fds_links += f'<a class="glass-btn" style="text-decoration:none;" href="{pc_url}" target="_blank">PubChem LCSS ↗</a>'
-        if sig_url:
-            fds_links += f'<a class="glass-btn" style="text-decoration:none;" href="{sig_url}" target="_blank">Sigma-Aldrich ↗</a>'
+            fds_links = ""
+            if pc_url:
+                fds_links += f'<a class="glass-btn" style="text-decoration:none;" href="{pc_url}" target="_blank">PubChem LCSS ↗</a>'
+            if sig_url:
+                fds_links += f'<a class="glass-btn" style="text-decoration:none;" href="{sig_url}" target="_blank">Sigma-Aldrich ↗</a>'
 
-        props_slot.clear()
-        with props_slot:
-            dens_txt = f"{dens:.2f} g/mL" if dens else "N/A"
-            safe_html(
-                f"""
-                <div class="detail-box">
-                  <div class="detail-title">Propriétés Physico-Chimiques</div>
-                  <div class="kv-grid">
-                    <div class="{form_cls}" {form_click}><div class="kv-label">Formule &amp; Masse</div><div class="kv-val">{html.escape(formule)}</div></div>
-                    <div class="kv-item"><div class="kv-label">Densité</div><div class="kv-val">{dens_txt}</div></div>
-                    <div class="kv-item"><div class="kv-label">État physique</div><div class="kv-val">{html.escape(etat)}</div></div>
-                    <div class="kv-item"><div class="kv-label">Rareté &amp; Coût</div><div class="kv-val">{html.escape(rarete)}</div></div>
-                  </div>
-                  <div class="kv-item" style="margin-top:10px;"><div class="kv-label">Conditions de stockage</div><div class="kv-val">{html.escape(stockage)}</div></div>
-                </div>
-                <div class="detail-box">
-                  <div class="detail-title">Classification SGH &amp; FDS Officielles</div>
-                  {render_pictograms_html(pictos)}
-                  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">{fds_links}</div>
-                </div>
-                """
-            )
+            props_slot.clear()
+            with props_slot:
+                dens_txt = f"{dens:.2f} g/mL" if dens else "N/A"
+                safe_html(
+                    f"""
+                    <div class="detail-box">
+                      <div class="detail-title">Propriétés Physico-Chimiques</div>
+                      <div class="kv-grid">
+                        <div class="{form_cls}" {form_click}><div class="kv-label">Formule &amp; Masse</div><div class="kv-val">{html.escape(formule)}</div></div>
+                        <div class="kv-item"><div class="kv-label">Densité</div><div class="kv-val">{dens_txt}</div></div>
+                        <div class="kv-item"><div class="kv-label">État physique</div><div class="kv-val">{html.escape(etat)}</div></div>
+                        <div class="kv-item"><div class="kv-label">Rareté &amp; Coût</div><div class="kv-val">{html.escape(rarete)}</div></div>
+                      </div>
+                      <div class="kv-item" style="margin-top:10px;"><div class="kv-label">Conditions de stockage</div><div class="kv-val">{html.escape(stockage)}</div></div>
+                    </div>
+                    <div class="detail-box">
+                      <div class="detail-title">Classification SGH &amp; FDS Officielles</div>
+                      {render_pictograms_html(pictos)}
+                      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">{fds_links}</div>
+                    </div>
+                    """
+                )
+        except RuntimeError:
+            pass
+
+    async def open_fiche(row: dict[str, Any]):
+        await populate_fiche_container(fiche_body, row, in_drawer=True)
 
     # ------------------------------------------------------------------
-    # ONGLET 1 : CATALOGUE & SYNTHÈSES (ISOLÉ AU LABORATOIRE ACTIF)
+    # ONGLET 1 : CATALOGUE & SYNTHÈSES (3 VUES + BARRE FIXE + TIROIRS)
     # ------------------------------------------------------------------
     def render_catalog_tab():
         lid = cur_lab_id()
@@ -609,6 +640,10 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             if clean_val(r.get(f"Réactifs {i}"))
         })
 
+        saved_view = str(app.storage.user.get("catalog_view", "cards"))
+        if saved_view not in ("cards", "table", "split"):
+            saved_view = "cards"
+
         filters: dict[str, Any] = {
             "q": "",
             "rx": "Toutes",
@@ -616,35 +651,63 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             "sort": SORT_OPTIONS[0],
             "fav_only": False,
             "feasible_only": False,
+            "view": saved_view,
+            "selected_id": None,
         }
         log_timer: dict[str, Any] = {"ref": None}
 
-        with ui.element("div").classes("filter-bar"):
-            q_input = ui.input(
-                placeholder="Rechercher une molécule, un CAS, une réaction ou un réactif..."
-            ).props("outlined dense clearable")
-            rx_select = ui.select(["Toutes"] + reactions_list, value="Toutes", label="Réaction").props("outlined dense")
-            rea_select = ui.select(["Tous"] + reactants_list, value="Tous", label="Réactif").props("outlined dense")
-            sort_select = ui.select(SORT_OPTIONS, value=SORT_OPTIONS[0], label="Trier par").props("outlined dense")
-            export_btn = _btn("Export Excel (.xls)", style="height:40px;")
+        # Barre de filtres sticky sous la topbar
+        with ui.element("div").classes("sticky-bar"):
+            with ui.element("div").classes("filter-bar"):
+                q_input = ui.input(
+                    placeholder="Rechercher une molécule, un CAS, une réaction ou un réactif..."
+                ).props("outlined dense clearable")
+                rx_select = ui.select(["Toutes"] + reactions_list, value="Toutes", label="Réaction").props("outlined dense")
+                rea_select = ui.select(["Tous"] + reactants_list, value="Tous", label="Réactif").props("outlined dense")
+                sort_select = ui.select(SORT_OPTIONS, value=SORT_OPTIONS[0], label="Trier par").props("outlined dense")
+                export_btn = _btn("Export (.xls)", style="height:40px;")
 
-        with ui.element("div").classes("filter-subbar"):
-            with ui.element("div").style("display:flex;align-items:center;gap:16px;flex-wrap:wrap;"):
-                fav_check = ui.checkbox("Favoris uniquement")
-                feas_check = ui.checkbox("Réalisables uniquement (masquer ruptures)")
-            meta_slot = ui.element("div").classes("catalog-meta-row").style("margin-bottom:0;")
+            with ui.element("div").classes("filter-subbar"):
+                with ui.element("div").style("display:flex;align-items:center;gap:14px;flex-wrap:wrap;"):
+                    fav_check = ui.checkbox("Favoris uniquement")
+                    feas_check = ui.checkbox("Réalisables uniquement")
+                with ui.element("div").style("display:flex;align-items:center;gap:12px;flex-wrap:wrap;"):
+                    meta_slot = ui.element("div").classes("catalog-meta-row").style("margin-bottom:0;")
+                    view_seg_slot = ui.element("div")
 
         grid_slot = ui.element("div")
 
         def current_username() -> str:
             return str(app_state.get("username", "chercheur"))
 
+        def set_view_mode(mode: str):
+            if filters["view"] == mode:
+                return
+            filters["view"] = mode
+            app.storage.user["catalog_view"] = mode
+            draw_view_switcher()
+            refresh_grid()
+
+        def draw_view_switcher():
+            view_seg_slot.clear()
+            with view_seg_slot:
+                with ui.element("div").classes("view-seg"):
+                    for v_key, v_lbl in VIEW_MODES:
+                        cls = "view-seg-btn active" if filters["view"] == v_key else "view-seg-btn"
+                        _btn(
+                            html.escape(v_lbl),
+                            classes=cls,
+                            on_click=lambda _e, m=v_key: set_view_mode(m),
+                        )
+
+        draw_view_switcher()
+
         def get_filtered_rows():
             active_lid = cur_lab_id()
             rows = get_all_syntheses(lab_id=active_lid)
             favs = get_favorites(current_username(), lab_id=active_lid)
             inv_map = get_inventory_map(lab_id=active_lid)
-            q = clean_val(filters["q"]).lower()
+            q_norm = _norm_search(str(filters["q"]))
             rx_f = str(filters["rx"])
             rea_f = str(filters["rea"])
             out: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -656,9 +719,9 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                     continue
                 if rea_f != "Tous" and rea_f not in [clean_val(r.get(f"Réactifs {i}")) for i in range(1, 5)]:
                     continue
-                if q:
-                    blob = " ".join([clean_val(r.get(c)) for c in BASE_COLS] + [clean_val(r.get("SMILES"))]).lower()
-                    if q not in blob:
+                if q_norm:
+                    blob = _norm_search(" ".join([clean_val(r.get(c)) for c in BASE_COLS] + [clean_val(r.get("SMILES"))]))
+                    if q_norm not in blob:
                         continue
                 feas = _check_synthesis_feasibility(r, inv_map)
                 if filters["feasible_only"] and feas["has_missing"]:
@@ -673,7 +736,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
             else:
                 out.sort(key=lambda pair: clean_val(pair[0].get("Produit final")).lower())
 
-            return out, favs, inv_map
+            return out, favs, inv_map, len(rows)
 
         def reset_filters(_e=None):
             q_input.value = ""
@@ -699,7 +762,7 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
 
         def refresh_grid():
             active_lid = cur_lab_id()
-            filtered_pairs, favs, inv_map = get_filtered_rows()
+            filtered_pairs, favs, inv_map, total_count = get_filtered_rows()
 
             if len(filtered_pairs) == 0 and clean_val(filters["q"]):
                 schedule_zero_result_log(str(filters["q"]))
@@ -719,84 +782,199 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
 
             meta_slot.clear()
             with meta_slot:
-                warn_txt = f" · {missing_cards} AVEC RÉACTIF MANQUANT" if missing_cards > 0 else ""
+                warn_txt = f" · {missing_cards} MANQUANT(S)" if missing_cards > 0 else ""
                 safe_html(f"<span>{len(filtered_pairs)} FICHE(S){warn_txt}</span>")
                 if has_active_filter:
-                    _btn("Réinitialiser", style="padding:4px 10px;font-size:0.72rem;", on_click=reset_filters)
+                    _btn("Réinitialiser", style="padding:3px 9px;font-size:0.71rem;", on_click=reset_filters)
 
             grid_slot.clear()
             with grid_slot:
                 if not filtered_pairs:
-                    safe_html(
-                        '<div class="hud-card"><div class="section-kicker">AUCUN RÉSULTAT</div>'
-                        '<h2>Aucune molécule dans ce laboratoire pour ces filtres</h2>'
-                        '<p class="muted-text">Ajoutez votre première fiche dans l\'onglet Nouvelle Fiche ou ajustez vos critères.</p></div>'
-                    )
+                    with ui.element("div").classes("empty-state"):
+                        if total_count == 0:
+                            safe_html(
+                                '<div class="section-kicker">CATALOGUE VIDE</div>'
+                                '<h3>Aucune fiche de synthèse dans ce laboratoire</h3>'
+                                '<p>Utilisez l\'onglet <strong>Nouvelle Fiche</strong> dans la barre latérale pour ajouter votre première molécule avec extraction automatique PubChem.</p>'
+                            )
+                        else:
+                            safe_html(
+                                '<div class="section-kicker">AUCUN RÉSULTAT</div>'
+                                '<h3>Aucune synthèse ne correspond à vos filtres</h3>'
+                                '<p>Essayez un autre mot-clé, désactivez le filtre « Réalisables uniquement » ou réinitialisez la recherche.</p>'
+                            )
+                            _btn("Réinitialiser les filtres", classes="glass-btn glass-btn-accent", on_click=reset_filters)
                     return
 
-                with ui.element("div").classes("catalog-grid"):
-                    for row, feas in filtered_pairs:
-                        prod = clean_val(row.get("Produit final")) or "Sans nom"
-                        cas = clean_val(row.get("Numéro CAS"))
-                        smi = clean_val(row.get("SMILES"))
-                        rx1, rx2 = clean_val(row.get("Réaction 1")), clean_val(row.get("Réaction 2"))
-                        rdt = clean_val(row.get("Rendement"))
-                        formule = clean_val(row.get("Formule brute & masse"))
-                        reas = [clean_val(row.get(f"Réactifs {i}")) for i in range(1, 5) if clean_val(row.get(f"Réactifs {i}"))]
-                        img_2d = _fast_card_2d_url(cas, prod, smiles=smi)
-                        is_fav = prod in favs
+                v_mode = str(filters["view"])
 
-                        card_cls = "mol-card mol-card-missing" if feas["has_missing"] else "mol-card"
-                        cas_tag = (
-                            f'<span class="mono-tag copyable-tag" title="Cliquer pour copier le CAS" onclick="{_copy_onclick(cas, f"CAS {cas}")}">CAS {html.escape(cas)}</span>'
-                            if cas
-                            else ""
-                        )
-                        rdt_tag = f'<span class="yield-tag">Rdt {html.escape(rdt)}</span>' if rdt else ""
-                        miss_tag = (
-                            f'<span class="stock-pill stock-empty">Manque : {html.escape(feas["missing"][0])}{" +" if len(feas["missing"]) > 1 else ""}</span>'
-                            if feas["has_missing"]
-                            else ""
-                        )
+                # --- MODE 1 : CARTES ---
+                if v_mode == "cards":
+                    with ui.element("div").classes("catalog-grid"):
+                        for row, feas in filtered_pairs:
+                            prod = clean_val(row.get("Produit final")) or "Sans nom"
+                            cas = clean_val(row.get("Numéro CAS"))
+                            smi = clean_val(row.get("SMILES"))
+                            rx1, rx2 = clean_val(row.get("Réaction 1")), clean_val(row.get("Réaction 2"))
+                            rdt = clean_val(row.get("Rendement"))
+                            formule = clean_val(row.get("Formule brute & masse"))
+                            reas = [clean_val(row.get(f"Réactifs {i}")) for i in range(1, 5) if clean_val(row.get(f"Réactifs {i}"))]
+                            img_2d = _fast_card_2d_url(cas, prod, smiles=smi)
+                            is_fav = prod in favs
 
-                        with ui.element("article").classes(card_cls).on("click", make_open_fiche_handler(row)):
-                            safe_html(HEX_WATERMARK_SVG)
-
-                            with ui.element("div").classes("mol-card-top"):
-                                with ui.element("div"):
-                                    safe_html(f'<h3 class="mol-title">{html.escape(prod)}</h3>')
-                                    safe_html(f'<div class="mol-subrow">{cas_tag}{rdt_tag}{_stock_badge_html(prod, inv_map)}{miss_tag}</div>')
-
-                                fav_cls = "fav-btn is-fav" if is_fav else "fav-btn"
-                                fav_btn = ui.element("button").classes(fav_cls).props(
-                                    'title="Ajouter / Retirer des favoris"'
-                                ).on("click.stop", lambda _e, p=prod, lab=active_lid: (toggle_favorite(current_username(), p, lab_id=lab), refresh_grid()))
-                                with fav_btn:
-                                    safe_html("★" if is_fav else "☆")
-
-                            rx_badges = ""
-                            if rx1:
-                                rx_badges += f'<span class="rx-pill">{html.escape(rx1)}</span>'
-                            if rx2:
-                                rx_badges += f'<span class="muted-small">➔</span><span class="rx-pill">{html.escape(rx2)}</span>'
-
-                            img_block = (
-                                f'<img class="mol-2d-adaptive" src="{img_2d}" alt="{html.escape(prod)}" loading="lazy" />'
-                                if img_2d else '<span class="muted-small">Aperçu 2D</span>'
+                            card_cls = "mol-card mol-card-missing" if feas["has_missing"] else "mol-card"
+                            cas_tag = (
+                                f'<span class="mono-tag copyable-tag" title="Cliquer pour copier le CAS" onclick="{_copy_onclick(cas, f"CAS {cas}")}">CAS {html.escape(cas)}</span>'
+                                if cas
+                                else ""
                             )
-                            safe_html(
-                                f"""
-                                <div class="mol-card-body">
-                                  <div>
-                                    <div class="rx-line">{rx_badges}</div>
-                                    <div class="mol-info-line"><strong>Réactifs :</strong> {html.escape(", ".join(reas) or "N/A")}</div>
-                                    <div class="mol-info-line"><strong>Formule :</strong> {html.escape(formule or "N/A")}</div>
-                                    {render_pictograms_html(clean_val(row.get("Pictogrammes danger")))}
-                                  </div>
-                                  <div class="mol-preview-box">{img_block}</div>
-                                </div>
-                                """
+                            rdt_tag = f'<span class="yield-tag">Rdt {html.escape(rdt)}</span>' if rdt else ""
+                            miss_tag = (
+                                f'<span class="stock-pill stock-empty">Manque : {html.escape(feas["missing"][0])}{" +" if len(feas["missing"]) > 1 else ""}</span>'
+                                if feas["has_missing"]
+                                else ""
                             )
+
+                            with ui.element("article").classes(card_cls).on("click", make_open_fiche_handler(row)):
+                                with ui.element("div").classes("mol-card-top"):
+                                    with ui.element("div"):
+                                        safe_html(f'<h3 class="mol-title">{html.escape(prod)}</h3>')
+                                        safe_html(f'<div class="mol-subrow">{cas_tag}{rdt_tag}{_stock_badge_html(prod, inv_map)}{miss_tag}</div>')
+
+                                    fav_cls = "fav-btn is-fav" if is_fav else "fav-btn"
+                                    fav_btn = ui.element("button").classes(fav_cls).props(
+                                        'title="Ajouter / Retirer des favoris"'
+                                    ).on("click.stop", lambda _e, p=prod, lab=active_lid: (toggle_favorite(current_username(), p, lab_id=lab), refresh_grid()))
+                                    with fav_btn:
+                                        safe_html("★" if is_fav else "☆")
+
+                                rx_badges = ""
+                                if rx1:
+                                    rx_badges += f'<span class="rx-pill">{html.escape(rx1)}</span>'
+                                if rx2:
+                                    rx_badges += f'<span class="muted-small">➔</span><span class="rx-pill">{html.escape(rx2)}</span>'
+
+                                img_block = (
+                                    f'<img class="mol-2d-adaptive" src="{img_2d}" alt="{html.escape(prod)}" loading="lazy" />'
+                                    if img_2d else '<span class="muted-small">Aperçu 2D</span>'
+                                )
+                                safe_html(
+                                    f"""
+                                    <div class="mol-card-body">
+                                      <div>
+                                        <div class="rx-line">{rx_badges}</div>
+                                        <div class="mol-info-line"><strong>Réactifs :</strong> {html.escape(", ".join(reas) or "N/A")}</div>
+                                        <div class="mol-info-line"><strong>Formule :</strong> {html.escape(formule or "N/A")}</div>
+                                        {render_pictograms_html(clean_val(row.get("Pictogrammes danger")))}
+                                      </div>
+                                      <div class="mol-preview-box">{img_block}</div>
+                                    </div>
+                                    """
+                                )
+
+                # --- MODE 2 : TABLEAU DENSE ---
+                elif v_mode == "table":
+                    with ui.element("div").classes("cat-table-wrap"):
+                        safe_html(
+                            '<div class="cat-table-head">'
+                            '<div>Produit &amp; Formule</div>'
+                            '<div>Numéro CAS</div>'
+                            '<div>Voie réactionnelle</div>'
+                            '<div>Rendement</div>'
+                            '<div>Disponibilité</div>'
+                            '<div style="text-align:right;">Fav</div>'
+                            '</div>'
+                        )
+                        for row, feas in filtered_pairs:
+                            prod = clean_val(row.get("Produit final")) or "Sans nom"
+                            cas = clean_val(row.get("Numéro CAS"))
+                            rx1 = clean_val(row.get("Réaction 1")) or "—"
+                            rdt = clean_val(row.get("Rendement")) or "—"
+                            formule = clean_val(row.get("Formule brute & masse"))
+                            is_fav = prod in favs
+
+                            row_cls = "cat-table-row cat-table-row-missing" if feas["has_missing"] else "cat-table-row"
+                            if feas["has_missing"]:
+                                avail_html = f'<span class="stock-pill stock-empty">Manque {len(feas["missing"])}/{feas["total"]}</span>'
+                            elif feas["low"]:
+                                avail_html = '<span class="stock-pill stock-low">Seuil bas</span>'
+                            elif feas["total"] > 0:
+                                avail_html = '<span class="stock-pill stock-ok">Réalisable</span>'
+                            else:
+                                avail_html = '<span class="muted-small">—</span>'
+
+                            cas_cell = (
+                                f'<span class="mono-tag copyable-tag" title="Copier CAS" onclick="{_copy_onclick(cas, f"CAS {cas}")}">{html.escape(cas)}</span>'
+                                if cas
+                                else '<span class="muted-small">N/A</span>'
+                            )
+
+                            with ui.element("div").classes(row_cls).on("click", make_open_fiche_handler(row)):
+                                safe_html(
+                                    f'<div><strong style="color:var(--txt);font-size:0.92rem;">{html.escape(prod)}</strong>'
+                                    f'<div class="muted-small">{html.escape(formule or "Formule N/A")}</div></div>'
+                                )
+                                safe_html(f'<div>{cas_cell}</div>')
+                                safe_html(f'<div class="muted-small" style="color:var(--txt);">{html.escape(rx1)}</div>')
+                                safe_html(f'<div><span class="yield-tag">{html.escape(rdt)}</span></div>')
+                                safe_html(f'<div>{avail_html}</div>')
+                                with ui.element("div").style("display:flex;justify-content:flex-end;"):
+                                    fav_cls = "fav-btn is-fav" if is_fav else "fav-btn"
+                                    fav_btn = ui.element("button").classes(fav_cls).props(
+                                        'title="Favori"'
+                                    ).on("click.stop", lambda _e, p=prod, lab=active_lid: (toggle_favorite(current_username(), p, lab_id=lab), refresh_grid()))
+                                    with fav_btn:
+                                        safe_html("★" if is_fav else "☆")
+
+                # --- MODE 3 : VUE SCINDÉE (MASTER-DETAIL) ---
+                else:
+                    sel_row = next(
+                        (r for r, _f in filtered_pairs if r.get("id") == filters["selected_id"]),
+                        filtered_pairs[0][0],
+                    )
+                    filters["selected_id"] = sel_row.get("id")
+                    split_items_refs: dict[Any, Any] = {}
+
+                    with ui.element("div").classes("split-layout"):
+                        with ui.element("div").classes("split-list"):
+                            for row, feas in filtered_pairs:
+                                r_id = row.get("id")
+                                prod = clean_val(row.get("Produit final")) or "Sans nom"
+                                cas = clean_val(row.get("Numéro CAS"))
+                                rdt = clean_val(row.get("Rendement"))
+                                rx1 = clean_val(row.get("Réaction 1"))
+                                is_sel = r_id == filters["selected_id"]
+                                item_cls = "split-item"
+                                if is_sel:
+                                    item_cls += " active"
+                                if feas["has_missing"]:
+                                    item_cls += " split-item-missing"
+
+                                async def on_select_split(_e=None, target=row, tid=r_id):
+                                    filters["selected_id"] = tid
+                                    for k_id, btn_el in split_items_refs.items():
+                                        btn_el.classes(add="active") if k_id == tid else btn_el.classes(remove="active")
+                                    await populate_fiche_container(split_detail_slot, target, in_drawer=False)
+
+                                with ui.element("button").classes(item_cls).on("click", on_select_split) as s_btn:
+                                    rdt_b = f'<span class="yield-tag">{html.escape(rdt)}</span>' if rdt else ""
+                                    cas_b = f'<span class="muted-small">CAS {html.escape(cas)}</span>' if cas else ""
+                                    safe_html(
+                                        f'<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;">'
+                                        f'<strong style="font-size:0.88rem;color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{html.escape(prod)}</strong>'
+                                        f'{rdt_b}</div>'
+                                        f'<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;">'
+                                        f'<span class="muted-small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{html.escape(rx1 or "—")}</span>'
+                                        f'{cas_b}</div>'
+                                    )
+                                split_items_refs[r_id] = s_btn
+
+                        split_detail_slot = ui.element("div").classes("split-detail")
+
+                    async def _load_initial_split(target=sel_row):
+                        await populate_fiche_container(split_detail_slot, target, in_drawer=False)
+
+                    ui.timer(0.02, _load_initial_split, once=True)
 
         q_input.on_value_change(lambda e: (filters.update(q=e.value or ""), refresh_grid()))
         rx_select.on_value_change(lambda e: (filters.update(rx=e.value or "Toutes"), refresh_grid()))
@@ -831,8 +1009,8 @@ def build_catalog_and_proposal_views(app_state: dict[str, Any], on_data_changed=
                 '<p class="muted-text" style="margin-bottom:18px;">Saisissez un numéro CAS pour récupérer automatiquement la formule brute, la masse molaire, la densité, l\'état physique et les pictogrammes SGH depuis PubChem.</p>'
             )
 
-            with ui.element("div").style("display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center;margin-bottom:16px;"):
-                in_cas = ui.input(label="Numéro CAS *", placeholder="Ex : 121-33-5 (Vanilline)").props("outlined dense")
+            with ui.element("div").classes("r-grid-activity").style("margin-bottom:16px;"):
+                in_cas = ui.input(label="Numéro CAS *", placeholder="Ex : 121-33-5 (Vanilline)").props("outlined dense").style("grid-column:span 2;")
                 btn_fetch = _btn("Auto-remplir via PubChem", classes="glass-btn glass-btn-accent", style="height:40px;padding:0 18px;")
 
             with ui.element("div").classes("form-grid-2"):

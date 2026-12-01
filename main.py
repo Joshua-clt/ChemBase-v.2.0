@@ -43,7 +43,7 @@ from database import (
     register_user_account,
     request_password_reset,
 )
-from theme import LOGO_SVG, THEME_TOGGLE_SVGS, inject_theme, safe_html
+from theme import LOGO_SVG, NAV_ICONS, THEME_TOGGLE_SVGS, inject_theme, safe_html
 from views_admin_analytics import build_analytics_and_admin_views
 from views_catalog import build_catalog_and_proposal_views
 from views_labo import build_labo_view
@@ -67,6 +67,15 @@ LAB_ROLE_LABELS = {
     "admin": "Responsable",
     "member": "Chercheur",
     "viewer": "Lecteur",
+}
+
+TAB_META = {
+    "recherche": ("Catalogue & Synthèses", "Fiches, réactions & faisabilité"),
+    "stocks": ("Inventaire & Commandes", "Quantités, seuils & traçabilité"),
+    "labo": ("Cahier de Laboratoire", "Stœchiométrie & essais archivés"),
+    "dashboard": ("Analytique R&D", "Rendements, dangers SGH & veille"),
+    "proposition": ("Nouvelle Fiche", "Extraction PubChem & contribution"),
+    "admin": ("Administration", "Modération, équipe & sécurité"),
 }
 
 init_db()
@@ -302,7 +311,6 @@ def serve_labo_attachment(request: Request, entry_id: int, lab_id: int | None = 
 
 @app.get("/api/v1/catalog")
 def api_v1_catalog(request: Request, q: str = "", lab_id: int | None = None):
-    """Point d'entrée JSON sécurisé (X-API-Key d'un labo ou session) pour ChemStudio."""
     lab = _resolve_api_lab(request, requested_lab_id=lab_id)
     if not lab:
         return JSONResponse(content={"error": "Clé X-API-Key invalide ou session manquante"}, status_code=401)
@@ -336,7 +344,6 @@ def api_v1_catalog(request: Request, q: str = "", lab_id: int | None = None):
 
 @app.get("/api/v1/molecule/{cas}")
 def api_v1_molecule(request: Request, cas: str, lab_id: int | None = None):
-    """Détail JSON d'une molécule par CAS (X-API-Key d'un labo ou session) pour ChemStudio."""
     lab = _resolve_api_lab(request, requested_lab_id=lab_id)
     if not lab:
         return JSONResponse(content={"error": "Clé X-API-Key invalide ou session manquante"}, status_code=401)
@@ -530,7 +537,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         render_main_app(user_labs, active_lab)
 
     # ------------------------------------------------------------------
-    # PORTAIL DE CONNEXION & INSCRIPTION LIBRE (IDENTIFIANT + MOT DE PASSE)
+    # PORTAIL DE CONNEXION & INSCRIPTION LIBRE
     # ------------------------------------------------------------------
     def render_auth_portal():
         page_root.clear()
@@ -552,11 +559,11 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
                 with ui.element("div").classes("auth-card"):
                     with ui.element("div").style("display:flex;flex-direction:column;align-items:center;text-align:center;"):
-                        with ui.element("div").classes("cb-logo-wrap").style("transform:scale(0.88);margin-bottom:-6px;"):
+                        with ui.element("div").classes("cb-logo-wrap").style("margin-bottom:-4px;"):
                             safe_html(LOGO_SVG)
                         safe_html(
                             '<div class="section-kicker">MULTI-LABORATORY R&amp;D PLATFORM</div>'
-                            '<h1 style="margin:4px 0 2px 0;font-size:1.85rem;font-weight:800;display:flex;align-items:center;gap:8px;">'
+                            '<h1 style="margin:6px 0 2px 0;font-size:1.82rem;font-weight:800;display:flex;align-items:center;gap:8px;">'
                             'ChemBase <span class="version-pill">v3.0</span></h1>'
                             '<p class="muted-small" style="margin:4px 0 0 0;">Espaces laboratoires isolés · Inventaire &amp; Cahier de paillasse</p>'
                         )
@@ -744,11 +751,11 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
                 with ui.element("div").classes("onboarding-shell"):
                     with ui.element("div").style("text-align:center;"):
-                        with ui.element("div").classes("cb-logo-wrap").style("transform:scale(0.84);margin-bottom:-8px;"):
+                        with ui.element("div").classes("cb-logo-wrap").style("margin-bottom:-4px;"):
                             safe_html(LOGO_SVG)
                         safe_html(
                             f'<div class="section-kicker">BIENVENUE, {html.escape(uname.upper())}</div>'
-                            '<h1 style="margin:4px 0 6px 0;font-size:1.9rem;font-weight:800;">Choisissez votre espace laboratoire</h1>'
+                            '<h1 style="margin:6px 0 6px 0;font-size:1.85rem;font-weight:800;">Choisissez votre espace laboratoire</h1>'
                             '<p class="muted-text">Vous n\'êtes encore rattaché à aucun laboratoire. Créez le vôtre en 10 secondes ou rejoignez une équipe.</p>'
                         )
 
@@ -758,7 +765,7 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
         ui.timer(0.05, lambda: ui.run_javascript(f'window.cbApplyTheme("{mode_now}");'), once=True)
 
     # ------------------------------------------------------------------
-    # APPLICATION PRINCIPALE (SCOPÉE AU LABORATOIRE ACTIF)
+    # APPLICATION PRINCIPALE : SIDEBAR RÉTRACTABLE + TOPBAR FIXE COMPACTE
     # ------------------------------------------------------------------
     def render_main_app(user_labs: list[dict[str, Any]], active_lab: dict[str, Any]):
         page_root.clear()
@@ -859,40 +866,6 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
 
                 account_dialog.open()
 
-            def switch_tab(tab_key: str):
-                if tab_key == "admin" and not is_admin:
-                    return
-                if tab_key == "proposition" and is_readonly:
-                    return
-                if state["tab"] == tab_key:
-                    return
-                state["tab"] = tab_key
-
-                for key, btn in tab_buttons.items():
-                    btn.classes(add="active") if key == tab_key else btn.classes(remove="active")
-
-                for key, panel in tab_panels.items():
-                    panel.classes(add="active") if key == tab_key else panel.classes(remove="active")
-
-                if tab_key == "recherche":
-                    logo_wrap.classes(remove="cb-logo-clickable")
-                    logo_wrap.props('title="ChemBase R&D"')
-                else:
-                    logo_wrap.classes(add="cb-logo-clickable")
-                    logo_wrap.props('title="Retour au Catalogue principal"')
-
-                if tab_key in dirty_tabs:
-                    dirty_tabs.discard(tab_key)
-                    hook = active_refresh_hooks.get(tab_key)
-                    if callable(hook):
-                        hook()
-
-                ui.run_javascript("window.cbMovePill(false);")
-
-            def on_logo_click():
-                if state["tab"] != "recherche":
-                    switch_tab("recherche")
-
             spotlight_dialog = ui.dialog().props('transition-show="fade" transition-hide="fade"')
             with spotlight_dialog:
                 with ui.element("div").classes("cb-spotlight-card"):
@@ -906,25 +879,67 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                     ).props("outlined dense clearable autofocus").style("width:100%;margin-bottom:12px;")
                     spot_results = ui.element("div").props('id="spotlight-results"').style("max-height:360px;overflow-y:auto;")
 
-            with ui.element("div").classes("app-shell"):
-                with ui.element("header").classes("top-header"):
-                    with ui.element("div").classes("brand-group"):
-                        with (
-                            ui.element("div")
-                            .classes("cb-logo-wrap")
-                            .props('id="cb-logo" title="ChemBase R&D"')
-                            .on("click", on_logo_click)
-                        ) as logo_wrap:
+            # Fond sombre mobile lorsqu'on ouvre la sidebar
+            ui.element("div").classes("cb-sb-backdrop").on("click", lambda _e: ui.run_javascript("window.cbCloseMobileNav();"))
+
+            topbar_title_slot: Any = None
+
+            def update_topbar_title(tab_key: str):
+                if topbar_title_slot is None:
+                    return
+                t_title, t_sub = TAB_META.get(tab_key, ("ChemBase", ""))
+                topbar_title_slot.clear()
+                with topbar_title_slot:
+                    safe_html(
+                        f'<div style="display:flex;align-items:baseline;gap:10px;min-width:0;">'
+                        f'<h1 class="cb-topbar-title">{html.escape(t_title)}</h1>'
+                        f'<span class="cb-topbar-sub">{html.escape(t_sub)}</span>'
+                        f'</div>'
+                    )
+
+            def switch_tab(tab_key: str):
+                if tab_key == "admin" and not is_admin:
+                    return
+                if tab_key == "proposition" and is_readonly:
+                    return
+                if state["tab"] == tab_key:
+                    ui.run_javascript("window.cbCloseMobileNav();")
+                    return
+                state["tab"] = tab_key
+
+                for key, btn in tab_buttons.items():
+                    btn.classes(add="active") if key == tab_key else btn.classes(remove="active")
+
+                for key, panel in tab_panels.items():
+                    panel.classes(add="active") if key == tab_key else panel.classes(remove="active")
+
+                update_topbar_title(tab_key)
+
+                if tab_key in dirty_tabs:
+                    dirty_tabs.discard(tab_key)
+                    hook = active_refresh_hooks.get(tab_key)
+                    if callable(hook):
+                        hook()
+
+                ui.run_javascript("window.cbCloseMobileNav();")
+
+            with ui.element("div").classes("app-layout"):
+                # --- SIDEBAR GAUCHE RÉTRACTABLE ---
+                with ui.element("aside").classes("cb-sidebar"):
+                    with ui.element("div").classes("sb-brand").props('title="Retour au Catalogue"').on("click", lambda _e: switch_tab("recherche")):
+                        with ui.element("div").classes("sb-logo"):
                             safe_html(LOGO_SVG)
+                        safe_html('<div class="sb-brand-title sb-hide"><span>ChemBase</span><span class="version-pill">v3.0</span></div>')
 
-                        with ui.element("div").classes("brand-text"):
-                            safe_html('<div class="section-kicker">MULTI-LABORATORY R&amp;D SYSTEM</div>')
-                            safe_html('<h1>ChemBase <span class="version-pill">v3.0</span></h1>')
-
-                    with ui.element("div").classes("header-actions"):
-                        # Sélecteur d'espace laboratoire
-                        with ui.element("button").classes("lab-pill").props('title="Changer d\'espace laboratoire"'):
-                            safe_html(f'<span class="status-dot status-ok"></span><span>{html.escape(cur_lab_name)}</span><span class="muted-small">▾</span>')
+                    with ui.element("div").classes("sb-lab-zone"):
+                        with ui.element("button").classes("sb-lab-btn").props(f'title="Laboratoire actif : {html.escape(cur_lab_name)}"'):
+                            safe_html(
+                                f'<span style="display:inline-flex;align-items:center;gap:8px;min-width:0;">'
+                                f'<span class="status-dot status-ok"></span>'
+                                f'<span class="sb-lab-name sb-hide">{html.escape(cur_lab_name)}</span>'
+                                f'</span>'
+                                f'<span class="muted-small sb-hide">▾</span>'
+                            )
                             with ui.menu():
                                 for lb in user_labs:
                                     lb_id = int(lb["id"])
@@ -937,224 +952,280 @@ def index_page(new_cas: str = "", new_name: str = "", new_smiles: str = ""):
                                 ui.separator()
                                 ui.menu_item("+ Créer ou rejoindre un laboratoire", on_click=open_lab_manager_modal)
 
-                        with (
-                            ui.element("button")
-                            .classes("glass-btn")
-                            .props('id="spotlight-trigger" title="Recherche rapide (Ctrl + K)"')
-                        ) as spot_trigger:
-                            safe_html('<span>Recherche rapide</span><span class="kbd-hint">Ctrl K</span>')
+                    nav_slot = ui.element("nav").classes("sb-nav")
+                    status_slot = ui.element("div").classes("sb-footer")
 
-                        status_slot = ui.element("div")
+                # --- COLONNE PRINCIPALE + TOPBAR FIXE ---
+                with ui.element("div").classes("cb-main-wrap"):
+                    with ui.element("header").classes("cb-topbar"):
+                        with ui.element("div").classes("cb-topbar-left"):
+                            with (
+                                ui.element("button")
+                                .classes("glass-btn icon-btn cb-mobile-btn")
+                                .props('title="Ouvrir le menu" aria-label="Menu"')
+                                .on("click", lambda _e: ui.run_javascript("window.cbToggleMobileNav();"))
+                            ):
+                                safe_html(NAV_ICONS["menu"])
 
-                        with (
-                            ui.element("button")
-                            .classes("user-pill")
-                            .props('title="Mon compte & Mot de passe"')
-                            .on("click", open_account_modal)
-                        ):
-                            role_disp = LAB_ROLE_LABELS.get(lab_role, role).upper()
-                            r_badge = '<span class="root-badge">FONDATEUR</span>' if is_root else f'<span class="mono-tag">{html.escape(role_disp)}</span>'
-                            safe_html(f'<span class="status-dot status-ok"></span><span>{html.escape(uname)}</span>{r_badge}')
+                            with (
+                                ui.element("button")
+                                .classes("glass-btn icon-btn cb-desktop-collapse")
+                                .props('title="Réduire / Agrandir la barre latérale" aria-label="Barre latérale"')
+                                .on("click", lambda _e: ui.run_javascript("window.cbToggleSidebar();"))
+                            ):
+                                safe_html(NAV_ICONS["sidebar"])
 
-                        with (
-                            ui.element("button")
-                            .classes("glass-btn")
-                            .props('title="Se déconnecter"')
-                            .style("padding:7px 11px;font-size:0.76rem;")
-                            .on("click", do_logout)
-                        ):
-                            safe_html("Sortir")
+                            topbar_title_slot = ui.element("div").style("min-width:0;")
 
-                        with (
-                            ui.element("button")
-                            .classes("glass-btn icon-btn")
-                            .props('id="theme-toggle" title="Changer de thème" aria-label="Changer de thème"')
-                            .on("click", toggle_theme)
-                        ):
-                            safe_html(THEME_TOGGLE_SVGS)
+                        with ui.element("div").classes("cb-topbar-right"):
+                            with (
+                                ui.element("button")
+                                .classes("glass-btn")
+                                .props('id="spotlight-trigger" title="Recherche rapide (Ctrl + K)"')
+                                .style("padding:6px 11px;")
+                            ) as spot_trigger:
+                                safe_html(
+                                    f'<span style="width:15px;height:15px;display:inline-flex;opacity:0.8;">{NAV_ICONS["search"]}</span>'
+                                    '<span class="spot-label-txt">Rechercher</span>'
+                                    '<span class="kbd-hint">Ctrl K</span>'
+                                )
 
-                nav_slot = ui.element("nav").classes("lg-nav").props('id="lg-nav"')
-                ui.element("div").classes("hud-divider")
+                            with (
+                                ui.element("button")
+                                .classes("user-pill")
+                                .props('title="Mon compte & Mot de passe"')
+                                .on("click", open_account_modal)
+                            ):
+                                role_disp = LAB_ROLE_LABELS.get(lab_role, role).upper()
+                                r_badge = (
+                                    '<span class="root-badge user-role-hide">FONDATEUR</span>'
+                                    if is_root
+                                    else f'<span class="mono-tag user-role-hide">{html.escape(role_disp)}</span>'
+                                )
+                                safe_html(f'<span class="status-dot status-ok"></span><span>{html.escape(uname)}</span>{r_badge}')
 
-                def refresh_chrome():
-                    for k in tab_panels:
-                        if k != state["tab"]:
-                            dirty_tabs.add(k)
+                            with (
+                                ui.element("button")
+                                .classes("glass-btn")
+                                .props('title="Se déconnecter"')
+                                .style("padding:6px 10px;font-size:0.76rem;")
+                                .on("click", do_logout)
+                            ):
+                                safe_html("Sortir")
 
-                    st = read_db_status(lab_id=cur_lab_id)
-                    dot_cls = "status-ok" if st["connected"] else "status-err"
-                    st_txt = (
-                        f"{st['engine']} · {st['molecules']} fiches"
-                        if st["connected"]
-                        else "DB introuvable"
-                    )
-                    status_slot.clear()
-                    with status_slot:
-                        safe_html(
-                            f'<div class="status-pill"><span class="status-dot {dot_cls}"></span><span>{html.escape(st_txt)}</span></div>'
+                            with (
+                                ui.element("button")
+                                .classes("glass-btn icon-btn")
+                                .props('id="theme-toggle" title="Changer de thème" aria-label="Changer de thème"')
+                                .on("click", toggle_theme)
+                            ):
+                                safe_html(THEME_TOGGLE_SVGS)
+
+                    def refresh_chrome():
+                        for k in tab_panels:
+                            if k != state["tab"]:
+                                dirty_tabs.add(k)
+
+                        st = read_db_status(lab_id=cur_lab_id)
+                        dot_cls = "status-ok" if st["connected"] else "status-err"
+                        st_txt = (
+                            f"{st['engine']} · {st['molecules']} fiches"
+                            if st["connected"]
+                            else "DB introuvable"
                         )
+                        status_slot.clear()
+                        with status_slot:
+                            safe_html(
+                                f'<div class="status-pill" title="{html.escape(st_txt)}" style="width:100%;justify-content:flex-start;">'
+                                f'<span class="status-dot {dot_cls}"></span>'
+                                f'<span class="sb-hide" style="overflow:hidden;text-overflow:ellipsis;">{html.escape(st_txt)}</span>'
+                                f'</div>'
+                            )
 
-                    admin_notifs = st["pending"] + st["alerts"] + (st["resets"] if is_super else 0)
-                    nav_defs = [
-                        ("recherche", "Catalogue & Synthèses", 0),
-                        ("stocks", "Inventaire & Commandes", st["low_stock"]),
-                        ("labo", "Cahier de Laboratoire", 0),
-                        ("dashboard", "Analytique", 0),
+                        admin_notifs = st["pending"] + st["alerts"] + (st["resets"] if is_super else 0)
+                        main_nav = [
+                            ("recherche", "Catalogue", 0),
+                            ("stocks", "Inventaire", st["low_stock"]),
+                            ("labo", "Cahier de Labo", 0),
+                            ("dashboard", "Analytique", 0),
+                        ]
+                        manage_nav: list[tuple[str, str, int]] = []
+                        if not is_readonly:
+                            manage_nav.append(("proposition", "Nouvelle Fiche", 0))
+                        if is_admin:
+                            manage_nav.append(("admin", "Administration", admin_notifs))
+
+                        tab_buttons.clear()
+                        nav_slot.clear()
+                        with nav_slot:
+                            safe_html('<div class="sb-section-lbl sb-hide">ESPACE LABO</div>')
+                            for key, label, badge_count in main_nav:
+                                cls = "sb-item active" if key == state["tab"] else "sb-item"
+                                badge_html = f'<span class="tab-badge">{badge_count}</span>' if badge_count > 0 else ""
+                                icon_svg = NAV_ICONS.get(key, "")
+                                with (
+                                    ui.element("button")
+                                    .classes(cls)
+                                    .props(f'title="{html.escape(label)}"')
+                                    .on("click", lambda _e, k=key: switch_tab(k))
+                                ) as btn:
+                                    safe_html(f'{icon_svg}<span class="sb-item-lbl sb-hide">{html.escape(label)}</span>{badge_html}')
+                                tab_buttons[key] = btn
+
+                            if manage_nav:
+                                safe_html('<div class="sb-section-lbl sb-hide" style="margin-top:8px;">GESTION</div>')
+                                for key, label, badge_count in manage_nav:
+                                    cls = "sb-item active" if key == state["tab"] else "sb-item"
+                                    badge_html = f'<span class="tab-badge">{badge_count}</span>' if badge_count > 0 else ""
+                                    icon_svg = NAV_ICONS.get(key, "")
+                                    with (
+                                        ui.element("button")
+                                        .classes(cls)
+                                        .props(f'title="{html.escape(label)}"')
+                                        .on("click", lambda _e, k=key: switch_tab(k))
+                                    ) as btn:
+                                        safe_html(f'{icon_svg}<span class="sb-item-lbl sb-hide">{html.escape(label)}</span>{badge_html}')
+                                    tab_buttons[key] = btn
+
+                    def launch_in_labo(prod_name: str):
+                        switch_tab("labo")
+                        if callable(labo_bridge["select"]):
+                            labo_bridge["select"](prod_name)
+                        ui.notify(f"« {prod_name} » chargé dans le calculateur de paillasse.", type="info")
+
+                    render_catalog_tab, render_proposal_tab, open_fiche_fn, trigger_prefill = build_catalog_and_proposal_views(
+                        state,
+                        on_data_changed=refresh_chrome,
+                        on_launch_in_labo=launch_in_labo,
+                    )
+                    render_stocks_tab, focus_stock_search = build_stocks_view(state, on_data_changed=refresh_chrome)
+                    render_labo_tab, select_in_labo = build_labo_view(state, on_data_changed=refresh_chrome)
+                    labo_bridge["select"] = select_in_labo
+                    render_analytics_tab, render_admin_tab = build_analytics_and_admin_views(
+                        state, on_data_changed=refresh_chrome
+                    )
+
+                    nav_targets = [
+                        ("recherche", "Onglet · Catalogue & Synthèses"),
+                        ("stocks", "Onglet · Inventaire & Commandes"),
+                        ("labo", "Onglet · Cahier de Laboratoire"),
+                        ("dashboard", "Onglet · Analytique"),
                     ]
                     if not is_readonly:
-                        nav_defs.append(("proposition", "Nouvelle Fiche", 0))
+                        nav_targets.append(("proposition", "Onglet · Nouvelle Fiche"))
                     if is_admin:
-                        nav_defs.append(("admin", "Administration", admin_notifs))
+                        nav_targets.append(("admin", "Onglet · Administration"))
 
-                    tab_buttons.clear()
-                    nav_slot.clear()
-                    with nav_slot:
-                        ui.element("div").classes("lg-pill").props('id="lg-pill"')
-                        for key, label, badge_count in nav_defs:
-                            cls = "lg-tab active" if key == state["tab"] else "lg-tab"
-                            badge_html = f'<span class="tab-badge">{badge_count}</span>' if badge_count > 0 else ""
-                            with ui.element("button").classes(cls).on("click", lambda _e, k=key: switch_tab(k)) as btn:
-                                safe_html(f"<span>{label}</span>{badge_html}")
-                            tab_buttons[key] = btn
-                    ui.run_javascript("setTimeout(() => window.cbMovePill(true), 30);")
+                    def render_spotlight_items():
+                        q = clean_val(spot_input.value).lower()
+                        mols = get_all_syntheses(lab_id=cur_lab_id)
+                        invs = get_all_inventory(lab_id=cur_lab_id)
 
-                def launch_in_labo(prod_name: str):
-                    switch_tab("labo")
-                    if callable(labo_bridge["select"]):
-                        labo_bridge["select"](prod_name)
-                    ui.notify(f"« {prod_name} » chargé dans le calculateur de paillasse.", type="info")
+                        spot_results.clear()
+                        with spot_results:
+                            found = 0
+                            for r in mols:
+                                prod = clean_val(r.get("Produit final"))
+                                cas = clean_val(r.get("Numéro CAS"))
+                                if not q or q in prod.lower() or q in cas.lower():
+                                    async def open_from_spot(_e=None, row=r):
+                                        spotlight_dialog.close()
+                                        switch_tab("recherche")
+                                        await open_fiche_fn(row)
 
-                render_catalog_tab, render_proposal_tab, open_fiche_fn, trigger_prefill = build_catalog_and_proposal_views(
-                    state,
-                    on_data_changed=refresh_chrome,
-                    on_launch_in_labo=launch_in_labo,
-                )
-                render_stocks_tab, focus_stock_search = build_stocks_view(state, on_data_changed=refresh_chrome)
-                render_labo_tab, select_in_labo = build_labo_view(state, on_data_changed=refresh_chrome)
-                labo_bridge["select"] = select_in_labo
-                render_analytics_tab, render_admin_tab = build_analytics_and_admin_views(
-                    state, on_data_changed=refresh_chrome
-                )
+                                    with ui.element("button").classes("spotlight-item").on("click", open_from_spot):
+                                        safe_html(f'<span><strong>{html.escape(prod)}</strong> <span class="muted-small">CAS {html.escape(cas or "N/A")}</span></span><span class="mono-tag">FICHE</span>')
+                                    found += 1
+                                    if found >= 5:
+                                        break
 
-                nav_targets = [
-                    ("recherche", "Onglet · Catalogue & Synthèses"),
-                    ("stocks", "Onglet · Inventaire & Commandes"),
-                    ("labo", "Onglet · Cahier de Laboratoire"),
-                    ("dashboard", "Onglet · Analytique"),
-                ]
-                if not is_readonly:
-                    nav_targets.append(("proposition", "Onglet · Nouvelle Fiche"))
-                if is_admin:
-                    nav_targets.append(("admin", "Onglet · Administration"))
+                            inv_hits = 0
+                            for it in invs:
+                                sub = clean_val(it.get("nom_substance"))
+                                loc = clean_val(it.get("emplacement"))
+                                if q and (q in sub.lower() or q in loc.lower()):
+                                    def jump_stock(_e=None, name=sub):
+                                        spotlight_dialog.close()
+                                        switch_tab("stocks")
+                                        focus_stock_search(name)
 
-                def render_spotlight_items():
-                    q = clean_val(spot_input.value).lower()
-                    mols = get_all_syntheses(lab_id=cur_lab_id)
-                    invs = get_all_inventory(lab_id=cur_lab_id)
+                                    with ui.element("button").classes("spotlight-item").on("click", jump_stock):
+                                        safe_html(f'<span><strong>{html.escape(sub)}</strong> <span class="muted-small">{it["quantite"]:g} {html.escape(clean_val(it.get("unite")))} · {html.escape(loc)}</span></span><span class="yield-tag">STOCK</span>')
+                                    inv_hits += 1
+                                    found += 1
+                                    if inv_hits >= 4:
+                                        break
 
-                    spot_results.clear()
-                    with spot_results:
-                        found = 0
-                        for r in mols:
-                            prod = clean_val(r.get("Produit final"))
-                            cas = clean_val(r.get("Numéro CAS"))
-                            if not q or q in prod.lower() or q in cas.lower():
-                                async def open_from_spot(_e=None, row=r):
-                                    spotlight_dialog.close()
-                                    switch_tab("recherche")
-                                    await open_fiche_fn(row)
+                            for key, lbl in nav_targets:
+                                if not q or q in lbl.lower():
+                                    def jump_tab(_e=None, k=key):
+                                        spotlight_dialog.close()
+                                        switch_tab(k)
 
-                                with ui.element("button").classes("spotlight-item").on("click", open_from_spot):
-                                    safe_html(f'<span><strong>{html.escape(prod)}</strong> <span class="muted-small">CAS {html.escape(cas or "N/A")}</span></span><span class="mono-tag">FICHE</span>')
-                                found += 1
-                                if found >= 5:
-                                    break
+                                    with ui.element("button").classes("spotlight-item").on("click", jump_tab):
+                                        safe_html(f'<span>{html.escape(lbl)}</span><span class="muted-small">Aller ➔</span>')
+                                    found += 1
 
-                        inv_hits = 0
-                        for it in invs:
-                            sub = clean_val(it.get("nom_substance"))
-                            loc = clean_val(it.get("emplacement"))
-                            if q and (q in sub.lower() or q in loc.lower()):
-                                def jump_stock(_e=None, name=sub):
-                                    spotlight_dialog.close()
-                                    switch_tab("stocks")
-                                    focus_stock_search(name)
+                            if found == 0:
+                                safe_html('<p class="muted-small" style="padding:8px;">Aucun résultat correspondant.</p>')
 
-                                with ui.element("button").classes("spotlight-item").on("click", jump_stock):
-                                    safe_html(f'<span><strong>{html.escape(sub)}</strong> <span class="muted-small">{it["quantite"]:g} {html.escape(clean_val(it.get("unite")))} · {html.escape(loc)}</span></span><span class="yield-tag">STOCK</span>')
-                                inv_hits += 1
-                                found += 1
-                                if inv_hits >= 4:
-                                    break
+                        ui.run_javascript("setTimeout(() => window.cbSpotResetSelection && window.cbSpotResetSelection(), 20);")
 
-                        for key, lbl in nav_targets:
-                            if not q or q in lbl.lower():
-                                def jump_tab(_e=None, k=key):
-                                    spotlight_dialog.close()
-                                    switch_tab(k)
+                    def open_spotlight(_e=None):
+                        spot_input.value = ""
+                        render_spotlight_items()
+                        spotlight_dialog.open()
 
-                                with ui.element("button").classes("spotlight-item").on("click", jump_tab):
-                                    safe_html(f'<span>{html.escape(lbl)}</span><span class="muted-small">Aller ➔</span>')
-                                found += 1
+                    spot_trigger.on("click", open_spotlight)
+                    spot_input.on_value_change(lambda _e: render_spotlight_items())
 
-                        if found == 0:
-                            safe_html('<p class="muted-small" style="padding:8px;">Aucun résultat correspondant.</p>')
+                    with ui.element("div").classes("cb-content"):
+                        with ui.element("main").classes("main-content"):
+                            with ui.element("section").classes("tab-panel active") as p_rec:
+                                active_refresh_hooks["recherche"] = render_catalog_tab()
+                            tab_panels["recherche"] = p_rec
 
-                    ui.run_javascript("setTimeout(() => window.cbSpotResetSelection && window.cbSpotResetSelection(), 20);")
+                            with ui.element("section").classes("tab-panel") as p_sto:
+                                active_refresh_hooks["stocks"] = render_stocks_tab()
+                            tab_panels["stocks"] = p_sto
 
-                def open_spotlight(_e=None):
-                    spot_input.value = ""
-                    render_spotlight_items()
-                    spotlight_dialog.open()
+                            with ui.element("section").classes("tab-panel") as p_labo:
+                                active_refresh_hooks["labo"] = render_labo_tab()
+                            tab_panels["labo"] = p_labo
 
-                spot_trigger.on("click", open_spotlight)
-                spot_input.on_value_change(lambda _e: render_spotlight_items())
+                            with ui.element("section").classes("tab-panel") as p_ana:
+                                active_refresh_hooks["dashboard"] = render_analytics_tab()
+                            tab_panels["dashboard"] = p_ana
 
-                with ui.element("main").classes("main-content"):
-                    with ui.element("section").classes("tab-panel active") as p_rec:
-                        active_refresh_hooks["recherche"] = render_catalog_tab()
-                    tab_panels["recherche"] = p_rec
+                            if not is_readonly:
+                                with ui.element("section").classes("tab-panel") as p_prop:
+                                    render_proposal_tab()
+                                tab_panels["proposition"] = p_prop
 
-                    with ui.element("section").classes("tab-panel") as p_sto:
-                        active_refresh_hooks["stocks"] = render_stocks_tab()
-                    tab_panels["stocks"] = p_sto
+                            if is_admin:
+                                with ui.element("section").classes("tab-panel") as p_adm:
+                                    active_refresh_hooks["admin"] = render_admin_tab()
+                                tab_panels["admin"] = p_adm
 
-                    with ui.element("section").classes("tab-panel") as p_labo:
-                        active_refresh_hooks["labo"] = render_labo_tab()
-                    tab_panels["labo"] = p_labo
+                        safe_html(
+                            f"""
+                            <footer class="app-footer">
+                              <span>CHEMBASE R&amp;D PLATFORM · ESPACE : {html.escape(cur_lab_name.upper())}</span>
+                              <span>MULTI-LABORATOIRES · TRAÇABILITÉ &amp; API SÉCURISÉE</span>
+                            </footer>
+                            """
+                        )
 
-                    with ui.element("section").classes("tab-panel") as p_ana:
-                        active_refresh_hooks["dashboard"] = render_analytics_tab()
-                    tab_panels["dashboard"] = p_ana
+                    update_topbar_title(state["tab"])
+                    refresh_chrome()
+                    dirty_tabs.clear()
 
-                    if not is_readonly:
-                        with ui.element("section").classes("tab-panel") as p_prop:
-                            render_proposal_tab()
-                        tab_panels["proposition"] = p_prop
-
-                    if is_admin:
-                        with ui.element("section").classes("tab-panel") as p_adm:
-                            active_refresh_hooks["admin"] = render_admin_tab()
-                        tab_panels["admin"] = p_adm
-
-                refresh_chrome()
-                dirty_tabs.clear()
-
-                if any(pending_prefill.values()) and not is_readonly:
-                    c_p, n_p, s_p = pending_prefill["cas"], pending_prefill["name"], pending_prefill["smiles"]
-                    pending_prefill.update(cas="", name="", smiles="")
-                    switch_tab("proposition")
-                    trigger_prefill(c_p, n_p, s_p)
-                    ui.notify("Molécule reçue depuis un module externe et pré-remplie.", type="info")
-
-                safe_html(
-                    f"""
-                    <footer class="app-footer">
-                      <span>CHEMBASE R&amp;D PLATFORM · ESPACE : {html.escape(cur_lab_name.upper())}</span>
-                      <span>MULTI-LABORATOIRES · TRAÇABILITÉ &amp; API SÉCURISÉE (CHEMSTUDIO)</span>
-                    </footer>
-                    """
-                )
+                    if any(pending_prefill.values()) and not is_readonly:
+                        c_p, n_p, s_p = pending_prefill["cas"], pending_prefill["name"], pending_prefill["smiles"]
+                        pending_prefill.update(cas="", name="", smiles="")
+                        switch_tab("proposition")
+                        trigger_prefill(c_p, n_p, s_p)
+                        ui.notify("Molécule reçue depuis un module externe et pré-remplie.", type="info")
 
         mode_now = "dark" if state["dark"] else "light"
         ui.timer(0.05, lambda: ui.run_javascript(f'window.cbApplyTheme("{mode_now}");'), once=True)
