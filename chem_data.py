@@ -23,7 +23,6 @@ SGH_DICT = {
     "SGH09": ("Dangereux env.", "sgh09.png"),
 }
 
-
 def _sgh_diamond(inner_svg: str) -> str:
     return (
         '<svg class="sgh-svg" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
